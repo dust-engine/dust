@@ -483,10 +483,6 @@ pub(crate) fn upscaler_evaluate(
     if reset_history && !blit {
         tracing::debug!("Resetting the {} history", session.backend().name());
     }
-    // Everything below records unconditionally, so `hdr_denoised_output`
-    // holds a complete frame for next frame's screen trace.
-    hdr_target.denoised_written = true;
-
     ctx.record(move |encoder, _| {
         let hdr = &mut *hdr_target;
         let views = encoder.lock(&hdr.view, vk::PipelineStageFlags2::COMPUTE_SHADER);

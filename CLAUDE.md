@@ -54,7 +54,7 @@ To see the game, `screenshot .claude/shot.png` saves its next frame, tone-mapped
 
 - **`crates/vdb/`** (`dust_vdb`) — Hierarchical voxel spatial index. A generic tree structure with configurable depth using const generics. Handles node pooling, bit-packed storage, and tree traversal. Tree shape configurable via `hierarchy!` macro. Performance-critical: compiled with `opt-level = 3` even in dev profile.
 
-- **`crates/pbr/`** (`dust_pbr`) — PBR ray-tracing renderer. Manages the Vulkan ray-tracing pipeline, Shader Binding Table (SBT), camera, and sky atmosphere rendering. Shaders in `crates/pbr/shaders/` are written in Slang. The path tracer (`path_tracer.rs`) is an alternative to the hybrid lighting below; its paths end in a radiance cache, NVIDIA's SHaRC (`sharc.rs`, `shaders/sharc.slang`), or, with the cache off, it's the unbiased reference.
+- **`crates/pbr/`** (`dust_pbr`) — PBR ray-tracing renderer. Manages the Vulkan ray-tracing pipeline, Shader Binding Table (SBT), camera, and sky atmosphere rendering. Shaders in `crates/pbr/shaders/` are written in Slang. The path tracer (`path_tracer.rs`) lights the scene, on by default; its paths end in a radiance cache, NVIDIA's SHaRC (`sharc.rs`, `shaders/sharc.slang`), or, with the cache off, it's the unbiased reference. With it off, the shadow pass lights the scene with the sun alone.
 
 - **`crates/vox/`** (`dust_vox`) — Voxel geometry, materials, and MagicaVoxel `.vox` file loading. Defines the voxel tree hierarchy as `hierarchy!(3, 3, 2, VoxLeafNode)`. Provides hit group shaders for voxel ray intersection and shadow rays.
 
@@ -75,7 +75,7 @@ To see the game, `screenshot .claude/shot.png` saves its next frame, tone-mapped
 ### Rendering Pipeline
 
 1. PBR ray-tracing pass → HDR output + G-buffers (albedo, normal, depth)
-2. Shadow pass → visibility
+2. Path tracer (SHaRC update and resolve, direct light, paths) → lighting; or, with path tracing off, the shadow pass → the sun's direct light
 3. Tone-mapping compute pass → HDR to LDR
 4. GPUI overlay, drawn and presented separately in its own layer
 

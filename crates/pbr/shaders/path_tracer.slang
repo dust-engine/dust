@@ -11,7 +11,8 @@
 // - SHARC_UPDATE: a path for a pixel of every block adds the light it finds to
 //   the cache, for each surface it reaches. Nothing is output.
 // - SHARC_QUERY: a path ends at a surface it bounces to once the cache holds the
-//   light that surface reflects.
+//   light that surface reflects. `directLight` gives every surface the camera
+//   sees its sunlight.
 
 import pbr_common;
 import sky_atmosphere;
@@ -89,6 +90,58 @@ float3 offsetRayOrigin(float3 p, float3 n) {
     return select(abs(p) < kOrigin, p + kFloatScale * n, moved);
 }
 
+// The sunlight that a surface reflects, from a direction sampled over the sun's
+// disk.
+float3 sunlight(float3 position, float3 normal, float3 albedo, inout uint seed) {
+    RayDesc ray;
+    ray.Origin = offsetRayOrigin(position, normal);
+    ray.Direction = sampleSunDisk(seed);
+    ray.TMin = 0.0;
+    ray.TMax = params.uniforms.far;
+    float cosSun = dot(normal, ray.Direction);
+    if (cosSun <= 0.0) {
+        return float3(0.0);
+    }
+    PathTracerPayload sun;
+    sun.hitT = 0.0;
+    TraceRay(
+        params.sceneBVH,
+        RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
+        ~0, 0, 1, 0, ray, sun
+    );
+    if (sun.hitT >= 0.0) {
+        return float3(0.0);
+    }
+    return albedo / kPi * cosSun
+         * params.sky.atmosphereParams.solar_illuminance
+         * params.sky.sampleTransmittanceAt(position - params.uniforms.cameraOrigin());
+}
+
+#if SHARC_QUERY
+// The sunlight that the surfaces the camera sees reflect, one thread per pixel.
+// `main` runs after this, from the first bounce. It's a pass of its own because
+// its shadows, which the camera sees, need the exact geometry, which the cache's
+// paths don't get (`PathTracerPass::exact_distance`). KosmicKrisp builds a
+// pipeline from its first ray generation shader only, so this is the one of a
+// pipeline of its own (path_tracer_sharc_direct.rtx.pipeline.ron).
+[shader("raygeneration")]
+void directLight() {
+    uint2 screenSize = DispatchRaysDimensions().xy;
+    uint2 pixel = DispatchRaysIndex().xy;
+    // The sky.
+    if (params.gbuffer.depthTexture[pixel] == 0.0) {
+        return;
+    }
+    // Inverting the frame index gives this pass different random numbers from
+    // the pixel's path in `main`.
+    uint seed = xxhash32(uint3(pixel, ~pc.frameIndex));
+    float3 position = params.pixelPositionWorldSpace(pixel, screenSize);
+    float3 normal = params.gbuffer.normalTexture[pixel].xyz;
+    float3 albedo = params.gbuffer.albedoSRGB[pixel].rgb;
+    params.outputTexture[pixel] += float4(sunlight(position, normal, albedo, seed), 0.0);
+}
+#endif
+
 [shader("raygeneration")]
 void main() {
 #if SHARC_UPDATE
@@ -135,28 +188,11 @@ void main() {
 #if SHARC_UPDATE
         albedo = max(albedo, kMinCachedAlbedo);
 #endif
-        RayDesc ray;
-        ray.Origin = offsetRayOrigin(position, normal);
-        ray.TMin = 0.0;
-        ray.TMax = params.uniforms.far;
-
-        // The sunlight the surface reflects.
+        // The sunlight the surface reflects. With the cache, `directLight` gives
+        // it to the surface the camera sees.
         float3 reflected = float3(0.0);
-        ray.Direction = sampleSunDisk(seed);
-        float cosSun = dot(normal, ray.Direction);
-        if (cosSun > 0.0) {
-            PathTracerPayload sun;
-            sun.hitT = 0.0;
-            TraceRay(
-                params.sceneBVH,
-                RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-                ~0, 0, 1, 0, ray, sun
-            );
-            if (sun.hitT < 0.0) {
-                reflected = albedo / kPi * cosSun
-                          * params.sky.atmosphereParams.solar_illuminance
-                          * params.sky.sampleTransmittanceAt(position - params.uniforms.cameraOrigin());
-            }
+        if (!SHARC_QUERY || bounce > 0) {
+            reflected = sunlight(position, normal, albedo, seed);
         }
 #if SHARC_UPDATE
         SharcHitData inCache = sharcSurface(cache, position, normal, albedo, min(emission, kMaxCachedRadiance));
@@ -170,6 +206,10 @@ void main() {
         if (bounce == pc.maxBounces) {
             break;
         }
+        RayDesc ray;
+        ray.Origin = offsetRayOrigin(position, normal);
+        ray.TMin = 0.0;
+        ray.TMax = params.uniforms.far;
         ray.Direction = sampleCosineHemisphere(normal, seed);
 #if SHARC_UPDATE
         SharcSetThroughput(path, albedo);

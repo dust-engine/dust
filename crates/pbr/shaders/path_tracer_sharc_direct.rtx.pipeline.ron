@@ -1,0 +1,24 @@
+// The sunlight at the surfaces the camera sees, before the SHARC query's paths
+// (`directLight` in path_tracer.slang). It's a pipeline of its own because
+// KosmicKrisp builds a pipeline from its first ray generation shader only.
+RayTracingPipeline(
+    stages: [
+        RayGen (
+            shader: (
+                path: "bazel://dust/crates/pbr/shaders/path_tracer_sharc_query.spv",
+                entry_point: "directLight"
+            )
+        ),
+        Miss (
+            shader: (
+                path: "bazel://dust/crates/pbr/shaders/path_tracer_sharc_query.spv",
+                entry_point: "missShader",
+            )
+        ),
+    ],
+    // Every library in the pipeline has to give the same sizes.
+    max_ray_payload_size: 64,
+    max_hit_attribute_size: 4,
+
+    layout: Path("bazel://dust/crates/pbr/shaders/pbr.playout.bin"),
+)

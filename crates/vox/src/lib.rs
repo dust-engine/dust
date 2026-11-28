@@ -323,7 +323,7 @@ fn setup(
     });
     // Every crate adds its libraries to all passes, so an index is the same in each.
     let path_tracer_library_index = library_indices[0];
-    assert_eq!(library_indices, [path_tracer_library_index; 3]);
+    assert_eq!(library_indices, [path_tracer_library_index; 4]);
 
     commands.insert_resource(VoxRenderState {
         primary_pipeline,

@@ -102,10 +102,10 @@ enum Command {
     /// Print whether the path tracer lights the scene, how many bounces its
     /// paths take, and whether they end in the radiance cache, or set them
     ///
-    /// It replaces the hybrid renderer's lighting. Without the cache it's the
-    /// reference: its paths are noisy, and the `reference` upscaler backend
-    /// averages them. Setting it, but for the debug view, resets the running
-    /// backend's history.
+    /// It's on by default; off, shadow rays light the scene with the sun alone.
+    /// Without the cache it's the reference: its paths are noisy, and the
+    /// `reference` upscaler backend averages them. Setting it, but for the
+    /// debug view, resets the running backend's history.
     PathTracer {
         /// Turn it on or off
         #[arg(value_enum)]

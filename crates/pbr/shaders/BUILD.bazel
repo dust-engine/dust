@@ -84,98 +84,6 @@ ron2bin(
     type = "raytracing-pipeline",
 )
 
-# The gather ray direction (gather_common.slang).
-slang_shader(
-    name = "gather_module",
-    srcs = ["gather_common.slang"],
-    out = "gather_common.slang-module",
-    hdrs = [
-        "//crates/pbr/shaders/sky_atmosphere:sky_atmosphere_module",
-        ":pbr_module",
-        ":random.slang",
-    ],
-    opts = ["-emit-ir"],
-)
-
-# Screen-space gather trace, compaction and debug overlay: three compute entry
-# points in one module (screen_trace.slang), all on the RT pipeline layout.
-slang_shader(
-    name = "screen_trace",
-    srcs = ["screen_trace.slang"],
-    hdrs = [
-        "//crates/pbr/shaders/sky_atmosphere:sky_atmosphere_module",
-        ":pbr_module",
-        ":gather_module",
-        ":random.slang",
-    ],
-    out = "screen_trace.spv",
-    profile = "sm_6_6",
-    target = "spirv",
-    opts = [
-        "-O3",
-        "-matrix-layout-row-major",
-        "-fvk-use-entrypoint-name",
-        "-entry",
-        "main",
-        "-stage",
-        "compute",
-        "-entry",
-        "compact",
-        "-stage",
-        "compute",
-        "-entry",
-        "debugOverlay",
-        "-stage",
-        "compute",
-    ],
-)
-ron2bin(
-    name = "screen_trace_comp_pipeline",
-    src = "screen_trace.comp.pipeline.ron",
-    out = "screen_trace.comp.pipeline.bin",
-    type = "compute-pipeline",
-)
-ron2bin(
-    name = "screen_trace_compact_comp_pipeline",
-    src = "screen_trace_compact.comp.pipeline.ron",
-    out = "screen_trace_compact.comp.pipeline.bin",
-    type = "compute-pipeline",
-)
-ron2bin(
-    name = "screen_trace_debug_comp_pipeline",
-    src = "screen_trace_debug.comp.pipeline.ron",
-    out = "screen_trace_debug.comp.pipeline.bin",
-    type = "compute-pipeline",
-)
-
-# Closest-depth HZB build: one compute dispatch for the whole mip chain
-# (hzb_build.slang). Own layout, auto-derived from the shader's bindings.
-slang_shader(
-    name = "hzb_build",
-    srcs = ["hzb_build.slang"],
-    out = "hzb_build.spv",
-    profile = "cs_6_6",
-    target = "spirv",
-    opts = [
-        "-O3",
-        "-matrix-layout-row-major",
-    ],
-)
-
-slang_playout(
-    name = "hzb_build_layout",
-    srcs = ["hzb_build.slang"],
-    out = "hzb_build.playout.bin",
-    set_attrs = ["0:push_descriptor"],
-)
-
-ron2bin(
-    name = "hzb_build_comp_pipeline",
-    src = "hzb_build.comp.pipeline.ron",
-    out = "hzb_build.comp.pipeline.bin",
-    type = "compute-pipeline",
-)
-
 # The payload the path tracer's hit groups fill in.
 slang_shader(
     name = "path_tracer_module",
@@ -233,6 +141,7 @@ _SHARC_OPTS = [
         "path_tracer",
         "path_tracer_sharc_update",
         "path_tracer_sharc_query",
+        "path_tracer_sharc_direct",
     ]
 ]
 
@@ -393,22 +302,16 @@ filegroup(
         ":path_tracer_sharc_update_rtx_pipeline",
         ":path_tracer_sharc_query",
         ":path_tracer_sharc_query_rtx_pipeline",
+        ":path_tracer_sharc_direct_rtx_pipeline",
         ":sharc_resolve",
         ":sharc_resolve_layout",
         ":sharc_resolve_comp_pipeline",
         ":sharc_debug",
         ":sharc_debug_playout",
         ":sharc_debug_comp_pipeline",
-        ":hzb_build",
-        ":hzb_build_layout",
-        ":hzb_build_comp_pipeline",
         ":reference_accumulate",
         ":reference_accumulate_layout",
         ":reference_accumulate_comp_pipeline",
-        ":screen_trace",
-        ":screen_trace_comp_pipeline",
-        ":screen_trace_compact_comp_pipeline",
-        ":screen_trace_debug_comp_pipeline",
         ":tonemap",
         ":tonemap_comp_pipeline",
         ":tonemap_playout",

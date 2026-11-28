@@ -6,7 +6,6 @@
 
 mod gpu;
 mod path_tracer;
-mod screen_trace;
 mod sky;
 mod upscaler;
 
@@ -44,15 +43,7 @@ impl GraphicsDebugView {
                 Some(cx.new(|cx| sky::SkyPage::new(window, cx)).into()),
             ),
             page("Primary rays", None),
-            page("HZB build", None),
             page("Shadow rays", None),
-            page(
-                "Screen trace",
-                Some(
-                    cx.new(|cx| screen_trace::ScreenTracePage::new(window, cx))
-                        .into(),
-                ),
-            ),
             page(
                 "Path tracer",
                 Some(

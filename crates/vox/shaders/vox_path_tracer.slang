@@ -1,8 +1,63 @@
 import vox_common;
 import path_tracer_common;
 
-// The voxel's face as the path tracer sees it: a Lambertian surface that may
-// emit. The hit group shares the primary rays' intersection shader.
+// The path tracer's rays see a leaf in one of two ways. A leaf that a ray
+// enters before the hit record's `voxel_distance` is marched voxel by voxel,
+// as the primary rays march it (`dda`). A leaf beyond that is its box, without
+// the 4x4x4 voxels in it: the box test costs far less than the march. The
+// radiance cache's paths march the leaves within 0.5 units, and the reference
+// and the direct light march them all (`PathTracerPass::exact_distance`).
+//
+// A ray hits a box where it enters it, on the face it enters through, and
+// passes through a box it starts in. The closest-hit shader gives the box the
+// average material of the leaf's voxels.
+//
+// The boxes block more light than the voxels. Seen as boxes everywhere, even
+// with the true material at every hit, the castle came out 19% darker than
+// with the voxels, and the emissive room 12% brighter. Most of that error is
+// in short rays: with voxels within 0.5 units, the mean error of 32x32-pixel
+// blocks against the reference was 1.2% in the castle and 2.1% in the emissive
+// room, and marching to 4 units only brought it to 1.1% and 1.6%. Voxels
+// everywhere gave 0.1% and 0.5%, the noise of the measurement.
+
+// The hit kind of a box. `dda` reports a voxel as kind 0.
+static const uint kHitBox = 1;
+
+[shader("intersection")]
+void intersectionShader(uniform VoxModelParams model) {
+    Block block = model.getCurrentPrimitive();
+    // Voxel space, as the primary rays' intersection shader maps the ray: the
+    // leaf is [0, 4]^3, and t stays the object-space t.
+    float invUnit = 1.0 / model.unit_size;
+    float3 origin = (ObjectRayOrigin() - float3(block.coords) * model.unit_size) * invUnit;
+    float3 dir = ddaSafeDirection(ObjectRayDirection()) * invUnit;
+    float3 t0 = (0.0 - origin) / dir;
+    float3 t1 = (4.0 - origin) / dir;
+    float3 tNear = min(t0, t1);
+    float3 tFar = max(t0, t1);
+    float tEnter = max(max(tNear.x, tNear.y), tNear.z);
+    float tExit = min(min(tFar.x, tFar.y), tFar.z);
+    if (tEnter >= tExit || tExit <= RayTMin()) {
+        return;
+    }
+    if (tEnter < model.voxel_distance) {
+        dda(origin, dir, block.mask, 1.0);
+        return;
+    }
+    if (tEnter < RayTMin()) {
+        return;
+    }
+    // The face it enters through is on the axis whose near plane it crosses
+    // last; the normal points back along the ray on that axis.
+    float3 entered = step(tNear.yzx, tNear) * step(tNear.zxy, tNear);
+    HitAttribute hit;
+    hit.voxelId = 0;
+    hit.setNormal(int8_t3(-sign(dir) * entered));
+    ReportHitWithAMDWorkaround(tEnter, kHitBox, hit);
+}
+
+// The surface as the path tracer sees it: a Lambertian surface that may emit.
+// A voxel has its own material, and a box the average of its leaf's voxels.
 [shader("closesthit")]
 void closestHitShader(
     uniform VoxModelParams model,

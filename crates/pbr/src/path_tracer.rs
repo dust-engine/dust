@@ -1,13 +1,13 @@
 //! The path tracer: lights the scene by brute force (path_tracer.slang).
 //!
-//! While [`RenderQualitySettings::path_tracing`] is on, it runs instead of
-//! [`HybridLightingSet`]: its paths start at the surfaces the primary rays hit,
-//! and it adds their light to the HDR output.
+//! While [`RenderQualitySettings::path_tracing`] is on, as it is by default, it
+//! runs instead of the shadow rays: its paths start at the surfaces the primary
+//! rays hit, and it adds their light to the HDR output.
 //!
 //! With the radiance cache ([`crate::sharc`]), its paths end in the cache, which
-//! two passes before them bring up to date. Without, it's the reference, a
-//! debugging tool to compare the renderer against: its paths are noisy, and the
-//! reference accumulator averages them.
+//! two passes before them bring up to date. Without the cache, it's the
+//! reference, a debugging tool to compare the renderer against: its paths are
+//! noisy, and the reference accumulator averages them.
 
 use std::ops::Deref;
 use std::sync::Arc;
@@ -29,8 +29,8 @@ use crate::camera::Camera;
 use crate::sharc::{self, SharcConstants, SharcParams, SharcSettings};
 use crate::sky::AtmosphereLUTs;
 use crate::{
-    HdrRenderTarget, HdrRenderTargetViewsExt, HybridLightingSet, JitterState, PbrInstanceData,
-    PbrPipelineParams, PbrRenderSet, RenderQualitySettings, build_camera_uniform,
+    HdrRenderTarget, HdrRenderTargetViewsExt, JitterState, PbrInstanceData, PbrPipelineParams,
+    PbrRenderSet, RenderQualitySettings, build_camera_uniform,
 };
 
 /// A ray-tracing pass of the path tracer.
@@ -49,17 +49,20 @@ pub struct PathTracer {
     pub sharc_update: PathTracerPass,
     /// Lights the frame with paths that end in the radiance cache.
     pub sharc_query: PathTracerPass,
+    /// Gives the surfaces the camera sees their sunlight, before `sharc_query`.
+    pub sharc_direct: PathTracerPass,
 }
 
 impl PathTracer {
     /// Every pass, for crates with geometry: they add a library with their hit
     /// groups to each pass's pipeline, and push the groups into its `sbt` each
     /// frame, in the order they push them into the other pipelines' tables.
-    pub fn passes_mut(&mut self) -> [&mut PathTracerPass; 3] {
+    pub fn passes_mut(&mut self) -> [&mut PathTracerPass; 4] {
         [
             &mut self.reference,
             &mut self.sharc_update,
             &mut self.sharc_query,
+            &mut self.sharc_direct,
         ]
     }
 }
@@ -70,10 +73,6 @@ impl Plugin for PathTracerPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(sharc::SharcPlugin);
         app.add_systems(Startup, setup.after(CreateDevice));
-        app.configure_sets(
-            PostUpdate,
-            HybridLightingSet.run_if(|settings: Res<RenderQualitySettings>| !settings.path_tracing),
-        );
         app.add_systems(
             PostUpdate,
             (
@@ -110,6 +109,9 @@ pub fn setup(
         sharc_query: pass(
             "bazel://dust/crates/pbr/shaders/path_tracer_sharc_query.rtx.pipeline.bin",
         ),
+        sharc_direct: pass(
+            "bazel://dust/crates/pbr/shaders/path_tracer_sharc_direct.rtx.pipeline.bin",
+        ),
     });
 }
 
@@ -123,17 +125,19 @@ fn create_sbts(
 ) {
     let path_tracer = &mut *path_tracer;
     if !settings.path_tracing {
-        path_tracer.reference.sbt = None;
-        path_tracer.sharc_update.sbt = None;
-        path_tracer.sharc_query.sbt = None;
+        for pass in path_tracer.passes_mut() {
+            pass.sbt = None;
+        }
     } else if sharc.enabled {
         path_tracer.reference.sbt = None;
         path_tracer.sharc_update.create_sbt(&pipelines);
         path_tracer.sharc_query.create_sbt(&pipelines);
+        path_tracer.sharc_direct.create_sbt(&pipelines);
     } else {
         path_tracer.reference.create_sbt(&pipelines);
         path_tracer.sharc_update.sbt = None;
         path_tracer.sharc_query.sbt = None;
+        path_tracer.sharc_direct.sbt = None;
     }
 }
 
@@ -148,7 +152,8 @@ struct PathTracerPush {
 }
 
 /// Lights the frame, after updating and resolving the radiance cache if the
-/// paths are to end in it.
+/// paths are to end in it. Then a pass before the paths gives the surfaces the
+/// camera sees their sunlight.
 pub(crate) fn path_trace_pass(
     mut ctx: SubmissionState,
     mut path_tracer: ResMut<PathTracer>,
@@ -187,7 +192,8 @@ pub(crate) fn path_trace_pass(
     let Some(lighting) = lighting.prepare(&pipelines) else {
         return;
     };
-    // The cache, and the passes that bring it up to date.
+    // The cache, the passes that bring it up to date, and the one that gives
+    // the surfaces the camera sees their sunlight.
     let mut cache_passes = None;
     if sharc_settings.enabled {
         let resolve = sharc
@@ -195,16 +201,16 @@ pub(crate) fn path_trace_pass(
             .get(&sharc.state.resolve_pipeline)
             .map(|pipeline| pipeline.clone().into_inner());
         let state = &mut *sharc.state;
-        let (Some(update), Some(resolve), Some(cache)) = (
+        let (Some(update), Some(resolve), Some(direct), Some(cache)) = (
             path_tracer.sharc_update.prepare(&pipelines),
             resolve,
+            path_tracer.sharc_direct.prepare(&pipelines),
             &mut state.cache,
         ) else {
             return;
         };
-        cache_passes = Some((update, resolve, cache, &mut state.bounces));
+        cache_passes = Some((update, resolve, direct, cache, &mut state.bounces));
     }
-
     // The primary rays' jitter: the paths' first positions are rebuilt from
     // their depth.
     let uniform = build_camera_uniform(camera, transform, None, jitter.offset);
@@ -314,7 +320,9 @@ pub(crate) fn path_trace_pass(
         // call. Calling it once here gives every pass below all of them.
         let descriptors = descriptors.as_slice();
 
-        if let Some((update, resolve, cache, bounces)) = cache_passes {
+        let mut direct_light = None;
+        if let Some((update, resolve, direct, cache, bounces)) = cache_passes {
+            direct_light = Some(direct);
             let buffer = encoder.lock(
                 &cache.buffer,
                 vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR
@@ -352,7 +360,14 @@ pub(crate) fn path_trace_pass(
                     hdr.render_extent.x.div_ceil(block),
                     hdr.render_extent.y.div_ceil(block),
                 );
-                trace(encoder, &mut uploader, update, descriptors, &push, extent);
+                trace(
+                    encoder,
+                    &mut uploader,
+                    update,
+                    descriptors,
+                    &push,
+                    extent,
+                );
             });
 
             encoder.use_buffer_resource(
@@ -391,6 +406,25 @@ pub(crate) fn path_trace_pass(
             }
         }
 
+        if let Some(direct) = direct_light {
+            encoder.timing_scope(profiler.as_deref_mut(), "direct light", |encoder| {
+                trace(
+                    encoder,
+                    &mut uploader,
+                    direct,
+                    descriptors,
+                    &push,
+                    hdr.render_extent,
+                );
+            });
+            // Both passes add to the output.
+            let read_write = Access {
+                stage: vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR,
+                access: vk::AccessFlags2::SHADER_STORAGE_READ
+                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            };
+            encoder.memory_barrier(read_write, read_write);
+        }
         encoder.timing_scope(profiler.as_deref_mut(), "path trace", |encoder| {
             trace(
                 encoder,
@@ -429,8 +463,8 @@ impl PathTracerPass {
 }
 
 /// Records a pass over `extent`, and the barriers pending before it.
-fn trace<'a>(
-    encoder: &mut CommandEncoder<'a>,
+fn trace(
+    encoder: &mut CommandEncoder,
     uploader: &mut BufferInitializer,
     (pipeline, sbt): (Arc<Pipeline>, &ShaderBindingTable),
     descriptors: &[vk::WriteDescriptorSet<'_>],

@@ -1,7 +1,5 @@
 pub mod camera;
-pub mod hzb;
 pub mod path_tracer;
-pub mod screen_trace;
 pub mod screenshot;
 pub mod sharc;
 pub mod sky;
@@ -163,7 +161,6 @@ impl Plugin for PbrRenderPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, setup.after(CreateDevice));
         app.add_systems(Startup, setup_upscaler.after(CreateDevice));
-        app.add_systems(Startup, hzb::setup_hzb.after(CreateDevice));
         app.init_resource::<JitterState>();
         app.init_resource::<RenderQualitySettings>();
         app.init_resource::<UpscalerSessionState>();
@@ -200,17 +197,9 @@ impl Plugin for PbrRenderPlugin {
                     .after(bevy_pumicite::rtx::build_rtx_pipeline_system)
                     .after(clear_debug_overlay)
                     .after(create_sbt),
-                hzb::ensure_hzb_resources
-                    .in_set(DefaultRenderSet)
-                    .after(ensure_hdr_target),
-                hzb::hzb_build_pass
-                    .in_set(DefaultRenderSet)
-                    .in_set(HybridLightingSet)
-                    .after(render)
-                    .after(hzb::ensure_hzb_resources),
                 shadow_pass
                     .in_set(DefaultRenderSet)
-                    .in_set(HybridLightingSet)
+                    .run_if(|settings: Res<RenderQualitySettings>| !settings.path_tracing)
                     .after(PbrRenderSet)
                     .after(render)
                     .after(create_sbt),
@@ -237,7 +226,6 @@ impl Plugin for PbrRenderPlugin {
         app.add_plugins(bevy_pumicite::rtx::tlas::TLASBuilderPlugin::<PbrInstanceData>::default());
 
         app.add_plugins(sky::SkyPlugin);
-        app.add_plugins(screen_trace::ScreenTracePlugin);
         app.add_plugins(path_tracer::PathTracerPlugin);
         app.configure_sets(
             PostUpdate,
@@ -267,11 +255,6 @@ impl Plugin for PbrRenderPlugin {
         );
     }
 }
-
-/// The passes that light the surfaces the primary rays hit: the shadow rays,
-/// the HZB and the screen trace.
-#[derive(SystemSet, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Clone)]
-pub(crate) struct HybridLightingSet;
 
 /// All the systems preparing for PBR raytracing render must go into this set.
 #[derive(SystemSet, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Clone)]
@@ -322,9 +305,6 @@ fn render(
         tracing::warn!("Frame not rendered; missing atmosphere uniform buffer");
         return;
     };
-    // Everything below records unconditionally, so next frame's `depth_prev`
-    // holds a complete depth buffer.
-    hdr.depth_written = true;
     ctx.record(move |encoder, _| {
         let sbt_buffer =
             uploader.create_preinitialized_buffer_retained(encoder, sbt.layout(), |slice| {
@@ -503,9 +483,6 @@ pub struct HdrRenderTargetViews {
     /// (`near / linearViewZ`: 1 = near, 0 = sky; UI pixels store 1). Written
     /// by the primary pass this frame.
     pub depth: FullImageView<Image>,
-    /// Last frame's `depth`, for the screen trace's history depth test.
-    /// `ensure_hdr_target` swaps the two images once per frame.
-    pub depth_prev: FullImageView<Image>,
     /// R16G16_SFLOAT. Screen-space motion vectors in pixels
     /// (currentPixel - prevPixel). Written by the primary RT pass.
     pub motion_vectors: FullImageView<Image>,
@@ -516,10 +493,7 @@ pub struct HdrRenderTargetViews {
     pub specular_albedo: FullImageView<Image>,
 
     /// R16G16B16A16_SFLOAT, display resolution. Denoised (and potentially
-    /// upscaled) raw radiance. Within a frame the screen trace reads it as
-    /// last frame's lit image (the radiance source for on-screen gather
-    /// hits) before the upscaler overwrites it, so one image serves as both
-    /// output and history; the upscaler keeps its own temporal state.
+    /// upscaled) raw radiance.
     pub hdr_denoised_output: FullImageView<Image>,
 
     /// R16_SFLOAT, 1×1. Auto-exposure scale: multiplying the HDR color by this
@@ -538,7 +512,6 @@ pumicite::project_fields! {
         albedo: UintImageView<SrgbImageView<FullImageView<Image>>>,
         normal: SwizzledImageView<FullImageView<Image>>,
         depth: FullImageView<Image>,
-        depth_prev: FullImageView<Image>,
         motion_vectors: FullImageView<Image>,
         specular_albedo: FullImageView<Image>,
         hdr_denoised_output: FullImageView<Image>,
@@ -553,20 +526,9 @@ pub struct HdrRenderTarget {
     pub albedo_state: ResourceState,
     pub normal_state: ResourceState,
     pub depth_state: ResourceState,
-    pub depth_prev_state: ResourceState,
     pub debug_overlay_state: ResourceState,
     pub hdr_target_state: ResourceState,
     pub hdr_denoised_target_state: ResourceState,
-    /// `depth_prev` and `hdr_denoised_output` hold last frame's images. False
-    /// on the first frame after (re)creation and on any frame whose
-    /// predecessor did not record both the primary pass and the upscaler
-    /// (pipelines or session still loading), when they are undefined.
-    pub history_valid: bool,
-    /// `render` recorded this frame's primary pass (`depth` is written).
-    pub depth_written: bool,
-    /// `upscaler_evaluate` recorded this frame (`hdr_denoised_output` is
-    /// written).
-    pub denoised_written: bool,
     pub motion_vectors_state: ResourceState,
     pub specular_albedo_state: ResourceState,
     pub exposure_state: ResourceState,
@@ -660,8 +622,8 @@ pub struct RenderQualitySettings {
     pub quality: UpscalerQualityMode,
     /// The denoising / upscaling backend.
     pub upscaler: UpscalerBackend,
-    /// Whether the path tracer ([`path_tracer`]) lights the scene, instead of
-    /// the shadow rays and the screen trace.
+    /// Whether the path tracer ([`path_tracer`]) lights the scene. Off, the
+    /// shadow rays light it with the sun alone.
     pub path_tracing: bool,
     /// Bounces the path tracer's paths take after the camera ray's hit; 0
     /// leaves only direct light.
@@ -687,7 +649,7 @@ impl Default for RenderQualitySettings {
         Self {
             quality: UpscalerQualityMode::default(),
             upscaler,
-            path_tracing: false,
+            path_tracing: true,
             max_bounces: 8,
         }
     }
@@ -703,8 +665,8 @@ pub struct PbrRenderState {
     pub shadow_sbt: Option<ShaderBindingTable>,
 }
 /// Sub-pixel jitter for the current frame, in texels. Refreshed once per frame
-/// by [`advance_jitter`] and read by `render`, `shadow_pass`,
-/// `screen_trace_pass`, and `upscaler_evaluate`. All passes that sample the
+/// by [`advance_jitter`] and read by `render`, `shadow_pass`, the path
+/// tracer, and `upscaler_evaluate`. All passes that sample the
 /// jittered camera must use the same value, and it must match the
 /// `texel_jitter` handed to the upscaler dispatch.
 #[derive(Resource, Default)]
@@ -810,16 +772,6 @@ fn ensure_hdr_target(
         None => true,
     };
     if !needs_realloc {
-        let mut hdr = hdr_target.unwrap();
-        let hdr = &mut *hdr;
-        // Swap the states
-        std::mem::swap(&mut hdr.depth_state, &mut hdr.depth_prev_state);
-        // SAFETY: only image handles move between fields; nothing is freed.
-        let views = unsafe { hdr.view.get_mut_unchecked() };
-        std::mem::swap(&mut views.depth, &mut views.depth_prev);
-        hdr.history_valid = hdr.depth_written && hdr.denoised_written;
-        hdr.depth_written = false;
-        hdr.denoised_written = false;
         return;
     }
 
@@ -958,20 +910,18 @@ fn ensure_hdr_target(
     )
     .unwrap();
 
-    let [depth, depth_prev] = [c"G-Buffer Depth 0", c"G-Buffer Depth 1"].map(|name| {
-        Image::new_device(
-            allocator.clone(),
-            &vk::ImageCreateInfo {
-                format: vk::Format::R32_SFLOAT,
-                ..render_create_info
-            },
-        )
-        .unwrap()
-        .with_name(name)
-        .create_full_view()
-        .unwrap()
-        .with_name(name)
-    });
+    let depth = Image::new_device(
+        allocator.clone(),
+        &vk::ImageCreateInfo {
+            format: vk::Format::R32_SFLOAT,
+            ..render_create_info
+        },
+    )
+    .unwrap()
+    .with_name(c"G-Buffer Depth")
+    .create_full_view()
+    .unwrap()
+    .with_name(c"G-Buffer Depth View");
 
     let motion_vectors = Image::new_device(
         allocator.clone(),
@@ -1029,7 +979,6 @@ fn ensure_hdr_target(
         albedo,
         normal,
         depth,
-        depth_prev,
         motion_vectors,
         specular_albedo,
         hdr_denoised_output,
@@ -1042,7 +991,6 @@ fn ensure_hdr_target(
         albedo_state: Default::default(),
         normal_state: Default::default(),
         depth_state: Default::default(),
-        depth_prev_state: Default::default(),
         debug_overlay_state: Default::default(),
         hdr_target_state: Default::default(),
         motion_vectors_state: Default::default(),
@@ -1052,9 +1000,6 @@ fn ensure_hdr_target(
         display_extent: extent,
         render_extent,
         hdr_denoised_target_state: Default::default(),
-        history_valid: false,
-        depth_written: false,
-        denoised_written: false,
     });
 }
 
