@@ -109,11 +109,19 @@ struct GpuTimings {
 /// go through it to the game.
 pub(crate) struct PerformanceOverlay {
     snapshot: Option<PerformanceSnapshot>,
+    /// The GPU timings' labels, in the order they first appeared. The timings
+    /// list only the passes that ran in the latest frame, so a pass's place
+    /// there changes as others stop and start; its color is its place here
+    /// instead, so that it keeps it.
+    labels: Vec<&'static str>,
 }
 
 impl PerformanceOverlay {
     pub fn new(_: &mut gpui::Window, _: &mut Context<Self>) -> Self {
-        PerformanceOverlay { snapshot: None }
+        PerformanceOverlay {
+            snapshot: None,
+            labels: Vec::new(),
+        }
     }
 }
 
@@ -140,7 +148,16 @@ impl Render for PerformanceOverlay {
                     }),
                 })
             },
-            |this, snapshot, _, _| this.snapshot = Some(snapshot),
+            |this, snapshot, _, _| {
+                if let Some(gpu) = &snapshot.gpu {
+                    for &(label, _) in &gpu.timings {
+                        if !this.labels.contains(&label) {
+                            this.labels.push(label);
+                        }
+                    }
+                }
+                this.snapshot = Some(snapshot);
+            },
         );
         let mut contents = v_flex().gap_0p5();
         if let Some(snapshot) = &self.snapshot {
@@ -173,7 +190,9 @@ impl Render for PerformanceOverlay {
             }
             contents = contents.child(frame_time_graph(panel));
             if let Some(gpu) = &snapshot.gpu {
-                contents = contents.child(separator()).child(gpu_timings(gpu));
+                contents = contents
+                    .child(separator())
+                    .child(gpu_timings(gpu, &self.labels));
             }
         }
         div()
@@ -197,8 +216,9 @@ fn separator() -> impl IntoElement {
         .bg(gpui::white().opacity(0.2))
 }
 
-/// The per-operation GPU timing breakdown.
-fn gpu_timings(gpu: &GpuTimings) -> impl IntoElement {
+/// The per-operation GPU timing breakdown. A label's color is its place in
+/// `labels`.
+fn gpu_timings(gpu: &GpuTimings, labels: &[&'static str]) -> impl IntoElement {
     let mut contents = v_flex()
         .gap_0p5()
         .child(div().font_weight(gpui::FontWeight::BOLD).child("GPU"));
@@ -213,36 +233,38 @@ fn gpu_timings(gpu: &GpuTimings) -> impl IntoElement {
         });
     }
 
-    // A single stacked bar of per-stage GPU time. Its full width represents one
-    // 60 fps frame budget — unless the frame ran over budget, in which case the
-    // bar expands to the total so no stage is clipped.
-    const BUDGET_MS: f32 = 1000.0 / 60.0;
+    // A single stacked bar of per-stage GPU time. The track, the bar's full
+    // width, is the time a frame has at 30 fps, and each stage takes the width
+    // of its time on that scale. A frame that runs over goes past the track's
+    // end, by as much as it runs over.
+    const BUDGET_MS: f32 = 1000.0 / 30.0;
     let total: f32 = gpu.timings.iter().map(|&(_, ms)| ms).sum();
-    let scale_ms = total.max(BUDGET_MS);
+    let color = |label| {
+        let index = labels.iter().position(|&l| l == label).unwrap_or(0);
+        rgb(BAR_COLORS[index % BAR_COLORS.len()])
+    };
     contents = contents.child(
         h_flex()
             .h(px(22.))
             .w_full()
             .bg(gpui::black().opacity(0.4))
-            .children(gpu.timings.iter().enumerate().map(|(i, &(_, ms))| {
+            .children(gpu.timings.iter().map(|&(label, ms)| {
+                // Without `flex_shrink_0`, the stages would shrink to fit the
+                // track when the frame runs over.
                 div()
                     .h_full()
-                    .w(gpui::relative(ms / scale_ms))
-                    .bg(rgb(BAR_COLORS[i % BAR_COLORS.len()]))
+                    .flex_shrink_0()
+                    .w(gpui::relative(ms / BUDGET_MS))
+                    .bg(color(label))
             })),
     );
 
     // Legend mapping each color back to its stage and time.
-    for (i, &(label, ms)) in gpu.timings.iter().enumerate() {
+    for &(label, ms) in &gpu.timings {
         contents = contents.child(
             h_flex()
                 .gap_1()
-                .child(
-                    div()
-                        .size(px(10.))
-                        .rounded_sm()
-                        .bg(rgb(BAR_COLORS[i % BAR_COLORS.len()])),
-                )
+                .child(div().size(px(10.)).rounded_sm().bg(color(label)))
                 .child(format!("{label}: {ms:.3} ms")),
         );
     }
@@ -259,14 +281,22 @@ fn gpu_timings(gpu: &GpuTimings) -> impl IntoElement {
     )
 }
 
-/// Distinct colors cycled across stages so each segment is easy to tell apart.
-const BAR_COLORS: [u32; 6] = [
+/// The colors of the GPU timings, so each segment is easy to tell apart. A pass
+/// keeps its color, so there's one for each of the 12 timed passes; any more
+/// would repeat them.
+const BAR_COLORS: [u32; 12] = [
     0x4c9aff, // blue
     0x42c98a, // green
     0xffc84c, // amber
     0xff7a59, // orange
     0xb284ff, // purple
     0x4cd6d6, // teal
+    0xff6fb5, // pink
+    0xb8e04a, // lime
+    0x6f6fff, // indigo
+    0xc49a6c, // tan
+    0xe06ee0, // magenta
+    0xc8c8d0, // gray
 ];
 
 /// A simple auto-scaled line graph of the retained frame times, so spikes are

@@ -141,8 +141,10 @@ pub struct GpuProfiler {
     /// Recorded frames awaiting GPU completion and readback.
     pending: VecDeque<Frame>,
 
-    /// Latest resolved durations as `(label, milliseconds)`, in first-seen
-    /// order for stable display.
+    /// The durations of the latest frame read back, as `(label, milliseconds)`.
+    /// The order of the scopes a frame records can change from frame to frame,
+    /// so a label keeps its place while its pass runs, to keep the display
+    /// still.
     timings: Vec<(&'static str, f32)>,
 }
 
@@ -189,7 +191,7 @@ impl GpuProfiler {
         self.supported
     }
 
-    /// Latest resolved timings in first-seen order: `(label, milliseconds)`.
+    /// The timings of the latest frame read back: `(label, milliseconds)`.
     pub fn timings(&self) -> impl Iterator<Item = (&'static str, f32)> + '_ {
         self.timings.iter().copied()
     }
@@ -241,8 +243,25 @@ impl GpuProfiler {
                 ReadState::Ready => {
                     let frame = self.pending.pop_front().unwrap();
                     self.free_frame(&pool, &frame);
+                    // A pass that didn't run in this frame has no time now.
+                    self.timings
+                        .retain(|(label, _)| results.iter().any(|(l, _)| l == label));
+                    // A label the list doesn't have goes after the one recorded
+                    // before it, so a pass that runs again shows where it ran.
+                    let mut previous = None;
                     for (label, ms) in results {
-                        self.record_timing(label, ms);
+                        let index = match self.timings.iter().position(|(l, _)| *l == label) {
+                            Some(index) => {
+                                self.timings[index].1 = ms;
+                                index
+                            }
+                            None => {
+                                let index = previous.map_or(0, |previous| previous + 1);
+                                self.timings.insert(index, (label, ms));
+                                index
+                            }
+                        };
+                        previous = Some(index);
                     }
                 }
                 ReadState::Error => {
@@ -305,14 +324,6 @@ impl GpuProfiler {
             self.pending.clear();
         }
         self.overflowed = false;
-    }
-
-    fn record_timing(&mut self, label: &'static str, ms: f32) {
-        if let Some(entry) = self.timings.iter_mut().find(|(l, _)| *l == label) {
-            entry.1 = ms;
-        } else {
-            self.timings.push((label, ms));
-        }
     }
 
     // ─── Scope recording (called from the command encoder) ──────────────────
