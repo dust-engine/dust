@@ -22,7 +22,8 @@ use bevy::scene::CommandsSceneExt;
 use bevy_pumicite::CreateDevice;
 use dust_character::{Character, CharacterCamera};
 use dust_vox::{
-    VoxGeometry, VoxGpuMaterial, VoxInstance, VoxMaterial, VoxModel, VoxModelCollider, VoxPalette,
+    VoxGeometry, VoxGpuMaterial, VoxInstance, VoxMaterial, VoxMaterialEditor, VoxModel,
+    VoxModelCollider, VoxPalette,
 };
 use pumicite::Allocator;
 
@@ -810,12 +811,17 @@ fn wisp_voxel(p: UVec3) -> u8 {
 /// value at each, or `None` if every voxel is empty.
 fn build_model(
     allocator: &Allocator,
+    palette: &VoxPalette,
     extent: UVec3,
     voxel: impl Fn(UVec3) -> u8,
 ) -> Option<(VoxGeometry, VoxMaterial)> {
     let mut geometry = VoxGeometry::new(allocator.clone(), UNIT);
     let mut material = VoxMaterial::new(allocator.clone());
-    let mut accessor = geometry.tree.accessor_mut(&mut material);
+    let mut editor = VoxMaterialEditor {
+        material: &mut material,
+        palette,
+    };
+    let mut accessor = geometry.tree.accessor_mut(&mut editor);
     let mut empty = true;
     // Leaf by leaf (4³), so consecutive writes land in the accessor's hot leaf.
     for bz in (0..extent.z).step_by(4) {
@@ -860,7 +866,9 @@ fn setup_emissive_room(
 ) {
     let started = Instant::now();
     let grid = build_room();
-    let palette = palettes.add(palette(allocator.clone()).expect("emissive room palette"));
+    // Building the materials takes the palette's colors, for their leaves'
+    // averages (`VoxMaterialEditor`), so it's added to the assets after.
+    let room_palette = palette(allocator.clone()).expect("emissive room palette");
 
     // One model per chunk, built in parallel.
     let mut origins = Vec::new();
@@ -874,12 +882,15 @@ fn setup_emissive_room(
     let chunks: Vec<_> = std::thread::scope(|scope| {
         let grid = &grid;
         let allocator = &*allocator;
+        let room_palette = &room_palette;
         let builds: Vec<_> = origins
             .iter()
             .map(|&origin| {
                 let extent = (ROOM - origin).min(IVec3::splat(CHUNK)).as_uvec3();
                 scope.spawn(move || {
-                    let model = build_model(allocator, extent, |p| grid.get(origin + p.as_ivec3()));
+                    let model = build_model(allocator, room_palette, extent, |p| {
+                        grid.get(origin + p.as_ivec3())
+                    });
                     (origin, model)
                 })
             })
@@ -889,6 +900,14 @@ fn setup_emissive_room(
             .map(|build| build.join().unwrap())
             .collect()
     });
+    let wisp = build_model(
+        &allocator,
+        &room_palette,
+        UVec3::splat(WISP_SIZE),
+        wisp_voxel,
+    )
+    .expect("the wisp has voxels");
+    let palette = palettes.add(room_palette);
 
     // The chunks' colliders attach to this one static body, as the castle's do
     // to its scene root. The body can't go on the instances themselves: their
@@ -932,8 +951,7 @@ fn setup_emissive_room(
             .insert(ChildOf(room));
     }
 
-    let (geometry, material) =
-        build_model(&allocator, UVec3::splat(WISP_SIZE), wisp_voxel).expect("the wisp has voxels");
+    let (geometry, material) = wisp;
     let geometry = geometries.add(geometry);
     let material = materials.add(material);
     let model = commands

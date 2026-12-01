@@ -1,9 +1,12 @@
+// The tree's leaf node: `Block` in vox_common.slang.
 struct VdbLeaf
 {
     uint mask1;
     uint mask2;
     uint coords;
     uint material_ptr;
+    uint average_albedo;
+    uint average_emission;
 }
 
 struct VkAabbPositionsKHR

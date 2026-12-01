@@ -64,8 +64,22 @@ void closestHitShader(
     inout PathTracerPayload payload,
     in HitAttribute hitAttr,
 ) {
-    VoxMaterial mat = model.getMaterialForVoxel(hitAttr.voxelId);
-    float3 color = mat.albedo().rgb; // sRGB-encoded
+    float3 color; // sRGB-encoded
+    float3 emission;
+    if (HitKind() == kHitBox) {
+        Block block = model.getCurrentPrimitive();
+        color = float3(bit_cast<uint8_t4>(block.average_albedo).rgb) / 255.0;
+        // The voxels' emission as the primary rays output it, averaged, in
+        // RGB9E5: each 9-bit mantissa times 2^(exponent - 15 - 9).
+        uint packed = block.average_emission;
+        emission = float3(packed & 0x1FFu, (packed >> 9) & 0x1FFu, (packed >> 18) & 0x1FFu)
+                 * exp2(float(int(packed >> 27) - 24));
+    } else {
+        VoxMaterial mat = model.getMaterialForVoxel(hitAttr.voxelId);
+        color = mat.albedo().rgb;
+        // As the primary rays output it.
+        emission = color * mat.emission;
+    }
 
     float3x4 o2w = ObjectToWorld3x4();
     float3x3 rotation = float3x3(o2w[0].xyz, o2w[1].xyz, o2w[2].xyz);
@@ -73,6 +87,5 @@ void closestHitShader(
     payload.hitT = RayTCurrent();
     payload.normal = normalize(mul(rotation, float3(hitAttr.getNormal())));
     payload.albedo = select(color <= 0.04045, color / 12.92, pow((color + 0.055) / 1.055, 2.4));
-    // As the primary rays output it.
-    payload.emission = color * mat.emission;
+    payload.emission = emission;
 }

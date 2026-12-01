@@ -14,7 +14,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    VoxGeometry, VoxGpuMaterial, VoxInstanceTemplate, VoxMaterial, VoxModel, VoxModelCollider,
+    VoxGeometry, VoxGpuMaterial, VoxInstanceTemplate, VoxMaterial, VoxMaterialEditor, VoxModel,
+    VoxModelCollider,
     VoxPalette,
 };
 
@@ -342,7 +343,9 @@ impl AssetLoader for VoxLoader {
                 root_nodes.len()
             );
 
-            let palette_handle = load_context.add_labeled_asset("Palette", {
+            // Building the materials takes the palette's colors, for their leaves'
+            // averages (`VoxMaterialEditor`), so it's added to the assets after.
+            let palette = {
                 let mut entries = Box::new([VoxGpuMaterial::default(); 256]);
 
                 // Colors: dot_vox exposes the 256-entry RGBA palette as 0-based
@@ -361,7 +364,7 @@ impl AssetLoader for VoxLoader {
 
                 VoxPalette::new(self.allocator.clone(), &entries)
                     .map_err(VoxLoadingError::VulkanError)?
-            });
+            };
 
             let model_scenes: Vec<_> = {
                 // Add models
@@ -382,11 +385,12 @@ impl AssetLoader for VoxLoader {
                     .par_iter()
                     .map(|(model_id, model)| {
                         let (mut tree, attribute_allocator) =
-                            self.model_to_tree(model, settings.unit_size);
+                            self.model_to_tree(model, &palette, settings.unit_size);
                         let collider = tree.collider();
                         (*model_id, (tree, attribute_allocator, collider))
                     })
                     .collect_vec_list();
+                let palette_handle = load_context.add_labeled_asset("Palette", palette);
                 handles
                     .into_iter()
                     .flat_map(|a| a)
@@ -432,12 +436,21 @@ impl AssetLoader for VoxLoader {
 }
 
 impl VoxLoader {
-    fn model_to_tree(&self, model: &dot_vox::Model, unit_size: f32) -> (VoxGeometry, VoxMaterial) {
+    fn model_to_tree(
+        &self,
+        model: &dot_vox::Model,
+        palette: &VoxPalette,
+        unit_size: f32,
+    ) -> (VoxGeometry, VoxMaterial) {
         let mut geometry = VoxGeometry::new(self.allocator.clone(), unit_size);
         let mut material = VoxMaterial::new(self.allocator.clone());
+        let mut editor = VoxMaterialEditor {
+            material: &mut material,
+            palette,
+        };
 
         // Create 256x256x256 grid
-        let mut accessor = geometry.tree.accessor_mut(&mut material);
+        let mut accessor = geometry.tree.accessor_mut(&mut editor);
         let size_y = model.size.y;
 
         let mut min = UVec3::MAX;

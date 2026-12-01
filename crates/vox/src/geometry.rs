@@ -245,7 +245,10 @@ impl bevy_pumicite::rtx::blas::BLASBuilder for BlasBuilder {
                     vk::DescriptorBufferInfo {
                         buffer: device_buffer.vk_handle(),
                         offset: device_buffer.offset(),
-                        range: device_buffer.size().min(primitive_count as u64 * 4 * 4),
+                        range: device_buffer.size().min(
+                            primitive_count as u64
+                                * <crate::TreeRoot as dust_vdb::Node>::META[0].layout.size() as u64,
+                        ),
                     },
                     vk::DescriptorBufferInfo {
                         buffer: coords_buffer.vk_handle(),

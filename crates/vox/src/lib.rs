@@ -33,7 +33,7 @@ mod loader;
 mod material;
 pub mod physics;
 
-pub use material::{VoxLeafNode, VoxMaterial};
+pub use material::{VoxLeafNode, VoxMaterial, VoxMaterialEditor};
 
 /// Leaf node size: 96 bytes
 type TreeRoot = hierarchy!(3, 3, 2, VoxLeafNode);
@@ -341,7 +341,11 @@ struct VoxModelParams {
     material_info: u64,
     palette: u64,
     unit_size: f32,
-    _pad: u32,
+    /// The path tracer's rays march the voxels of the leaves they enter before
+    /// this distance, and see the leaves beyond it as boxes
+    /// (vox_path_tracer.slang): its pass's `exact_distance`. The other hit
+    /// groups don't read it.
+    voxel_distance: f32,
 }
 
 fn write_sbt_entries(
@@ -371,7 +375,10 @@ fn write_sbt_entries(
     assert_eq!(miss_index, 0); // Miss SBT index assumed to be 0 in the shader. If this assumption no longer holds true, update the shader.
     // Only the passes that run this frame have a table. While path tracing is off,
     // all of these are `None`.
-    let mut path_tracer_sbts = path_tracer.passes_mut().map(|pass| pass.sbt.as_mut());
+    let mut path_tracer_sbts = path_tracer.passes_mut().map(|pass| {
+        let exact_distance = pass.exact_distance;
+        pass.sbt.as_mut().map(|sbt| (sbt, exact_distance))
+    });
     for (mut model, source) in models.iter_mut() {
         model.sbt_index = u32::MAX;
         // The TLAS traces the entity's BLAS, which lags the `VoxModel` while a rebuild is
@@ -397,7 +404,7 @@ fn write_sbt_entries(
             material_info: material.buffer.device_address(),
             palette: palette.0.device_address(),
             unit_size: geometry.unit_size,
-            _pad: 0,
+            voxel_distance: 0.0,
         };
         model.sbt_index =
             sbt.push_hitgroup(vox_render_state.primary_library_index, 0, |param_dst| {
@@ -409,7 +416,11 @@ fn write_sbt_entries(
                 param_dst.copy_from_slice(bytemuck::bytes_of(&params));
             });
         assert_eq!(shadow_sbt_index, model.sbt_index);
-        for path_tracer_sbt in path_tracer_sbts.iter_mut().flatten() {
+        for (path_tracer_sbt, exact_distance) in path_tracer_sbts.iter_mut().flatten() {
+            let params = VoxModelParams {
+                voxel_distance: *exact_distance,
+                ..params
+            };
             let path_tracer_sbt_index = path_tracer_sbt.push_hitgroup(
                 vox_render_state.path_tracer_library_index,
                 0,

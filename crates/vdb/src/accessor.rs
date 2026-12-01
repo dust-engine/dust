@@ -231,6 +231,13 @@ where
                 <ROOT::LeafType as IsLeaf>::get_inflated_attribute_offset(coords),
                 value,
             );
+            // The overwrite doesn't make the leaf hot, so no purge settles it.
+            let settled = self.attributes.settle_attribute(
+                self.set_ptrs[0],
+                leaf_node.get_value().attribute_ptr(),
+                leaf_node.get_occupancy().as_ref(),
+            );
+            leaf_node.get_value_mut().set_attribute_ptr(settled);
         } else {
             // trick for now: set the bit to false, then after copy attribute, set it back.
 
@@ -437,6 +444,16 @@ where
                     .get_value_mut()
                     .set_attribute_ptr(new_attrib_ptr);
             }
+            // A full leaf keeps its inflated range, which is already laid out
+            // for its mask; it settles all the same.
+            let settled = self.attributes.settle_attribute(
+                last_leaf,
+                prev_access_leaf_node.get_value().attribute_ptr(),
+                prev_access_leaf_node.get_occupancy().as_ref(),
+            );
+            prev_access_leaf_node
+                .get_value_mut()
+                .set_attribute_ptr(settled);
             self.last_leaf = None;
         }
     }
@@ -639,6 +656,8 @@ mod tests {
     #[derive(Default)]
     struct TestAttributes {
         attribute_maps: Vec<Vec<u8>>,
+        /// The values of each leaf that settled, in order.
+        settled: Vec<Vec<u8>>,
     }
 
     impl Attributes for TestAttributes {
@@ -724,6 +743,13 @@ mod tests {
             self.attribute_maps.push(new);
             self.attribute_maps.len() as u32 - 1
         }
+
+        fn settle_attribute(&mut self, _leaf: u32, ptr: Self::Ptr, mask: &[usize]) -> Self::Ptr {
+            let values = &self.attribute_maps[ptr as usize];
+            assert_eq!(values.len(), crate::mask_count_ones(mask) as usize);
+            self.settled.push(values.clone());
+            ptr
+        }
     }
 
     #[test]
@@ -747,6 +773,46 @@ mod tests {
             ),
             2
         );
+    }
+
+    /// A leaf settles once its edit is over, with its range laid out for its
+    /// final mask: when the edit moves on, when the accessor is dropped, and
+    /// right away after an overwrite outside the hot leaf.
+    #[test]
+    fn test_settle() {
+        type MyTree = Tree<hierarchy!(2, 4, 2, u32)>;
+        let mut tree = MyTree::new();
+        let mut attributes = TestAttributes::default();
+        let mut accessor = tree.accessor_mut(&mut attributes);
+
+        // A partly filled leaf settles fitted, when the edit moves on.
+        accessor.set(UVec3::new(0, 0, 0), 1);
+        accessor.set(UVec3::new(1, 0, 0), 2);
+        assert!(accessor.attributes.settled.is_empty());
+        accessor.set(UVec3::new(8, 0, 0), 3);
+        assert_eq!(accessor.attributes.settled, vec![vec![1, 2]]);
+
+        // A full leaf keeps its inflated range, and settles all the same.
+        for z in 0..4 {
+            for y in 0..4 {
+                for x in 8..12 {
+                    accessor.set(UVec3::new(x, y, z), 4);
+                }
+            }
+        }
+        accessor.set(UVec3::new(0, 4, 0), 5);
+        assert_eq!(accessor.attributes.settled[1], vec![4; 64]);
+
+        // Overwriting a voxel outside the hot leaf settles the hot leaf, then
+        // the overwritten one.
+        accessor.set(UVec3::new(1, 0, 0), 6);
+        assert_eq!(accessor.attributes.settled[2..], [vec![5], vec![1, 6]]);
+
+        // Dropping the accessor settles its hot leaf.
+        accessor.set(UVec3::new(20, 0, 0), 7);
+        assert_eq!(accessor.attributes.settled.len(), 4);
+        drop(accessor);
+        assert_eq!(attributes.settled.last(), Some(&vec![7]));
     }
 
     #[test]

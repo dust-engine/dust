@@ -38,6 +38,12 @@ pub struct PathTracerPass {
     pub pipeline: Handle<RayTracingPipeline>,
     /// Only in the frames that run the pass.
     pub sbt: Option<ShaderBindingTable>,
+    /// How far the pass's rays see the exact geometry, in world units. Beyond
+    /// it, crates with geometry may give them a coarser version: most of its
+    /// bias is in short rays, and the radiance cache's paths can afford the
+    /// rest. The reference has to stay exact, and the camera sees the direct
+    /// light's shadows, so theirs is infinite.
+    pub exact_distance: f32,
 }
 
 /// The path tracer's passes. Each runs a permutation of path_tracer.slang.
@@ -93,24 +99,31 @@ pub fn setup(
     asset_server: Res<AssetServer>,
     mut pipeline_manager: ResMut<RtxPipelineManager>,
 ) {
-    let mut pass = |library: &'static str| {
+    let mut pass = |library: &'static str, exact_distance: f32| {
         let pipeline = pipeline_manager.add_pipeline();
         pipeline_manager.add_library_for_pipeline(&pipeline, asset_server.load(library));
         PathTracerPass {
             pipeline,
             sbt: None,
+            exact_distance,
         }
     };
     commands.insert_resource(PathTracer {
-        reference: pass("bazel://dust/crates/pbr/shaders/path_tracer.rtx.pipeline.bin"),
+        reference: pass(
+            "bazel://dust/crates/pbr/shaders/path_tracer.rtx.pipeline.bin",
+            f32::INFINITY,
+        ),
         sharc_update: pass(
             "bazel://dust/crates/pbr/shaders/path_tracer_sharc_update.rtx.pipeline.bin",
+            0.5,
         ),
         sharc_query: pass(
             "bazel://dust/crates/pbr/shaders/path_tracer_sharc_query.rtx.pipeline.bin",
+            0.5,
         ),
         sharc_direct: pass(
             "bazel://dust/crates/pbr/shaders/path_tracer_sharc_direct.rtx.pipeline.bin",
+            f32::INFINITY,
         ),
     });
 }

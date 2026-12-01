@@ -7,7 +7,7 @@ RayTracingPipeline (
                 entry_point: "closestHitShader",
             ),
             intersection: (
-                path: "bazel://dust/crates/vox/shaders/vox_pbr.spv",
+                path: "bazel://dust/crates/vox/shaders/vox_path_tracer.spv",
                 entry_point: "intersectionShader",
             ),
             param_size: 32

@@ -97,6 +97,19 @@ pub trait Attributes {
         new_mask: &[usize],
         coords: &UVec3,
     ) -> Self::Ptr; // need a value to represent: what are the ones to delete, and what are the ones to add?
+
+    /// Called when a leaf's voxels stop changing for now: when an edit moves
+    /// on from the hot leaf, or the accessor that edited it is dropped, and
+    /// after an overwrite of a voxel outside the hot leaf. The leaf's range is
+    /// laid out for `mask` then (fitted, or full when every voxel is set).
+    ///
+    /// Returns the pointer to store in the leaf. Pointer types that carry data
+    /// derived from the leaf's values, such as a summary of them that shaders
+    /// read from the leaf node, recompute it here; the default keeps the
+    /// pointer as it is.
+    fn settle_attribute(&mut self, _leaf: u32, ptr: Self::Ptr, _mask: &[usize]) -> Self::Ptr {
+        ptr
+    }
 }
 
 /// The relationship between a hierarchy's leaf inline value and an attribute
@@ -252,6 +265,13 @@ where
                 new_mask,
                 coords,
             ),
+        )
+    }
+
+    fn settle_attribute(&mut self, leaf: u32, ptr: Self::Ptr, mask: &[usize]) -> Self::Ptr {
+        (
+            self.0.settle_attribute(leaf, ptr.0, mask),
+            self.1.settle_attribute(leaf, ptr.1, mask),
         )
     }
 }

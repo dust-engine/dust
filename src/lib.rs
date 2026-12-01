@@ -13,8 +13,8 @@ use bevy::prelude::*;
 use bevy::scene::{CachedSceneAsset, CommandsSceneExt};
 use bevy_pumicite::CreateDevice;
 use dust_vox::{
-    VoxGeometry, VoxInstance, VoxMaterial, VoxModel, VoxModelBLASRebuild, VoxModelCollider,
-    VoxPalette,
+    VoxGeometry, VoxInstance, VoxMaterial, VoxMaterialEditor, VoxModel, VoxModelBLASRebuild,
+    VoxModelCollider, VoxPalette,
 };
 use pumicite::Allocator;
 
@@ -383,14 +383,20 @@ fn rainbow_origin_offset() -> f32 {
 }
 
 /// Paint one wedge of the rainbow (all stripes) into `geometry`/`material` at
-/// the given progress index. The caller is responsible for triggering the BLAS
-/// rebuild afterwards.
-fn paint_rainbow_wedge(geometry: &mut VoxGeometry, material: &mut VoxMaterial, progress: u32) {
+/// the given progress index; `palette` is the one the material's values index.
+/// The caller is responsible for triggering the BLAS rebuild afterwards.
+fn paint_rainbow_wedge(
+    geometry: &mut VoxGeometry,
+    material: &mut VoxMaterial,
+    palette: &VoxPalette,
+    progress: u32,
+) {
     let theta_lo = (progress as f32) * std::f32::consts::PI / RAINBOW_WEDGES as f32;
     let theta_hi = (progress as f32 + 1.0) * std::f32::consts::PI / RAINBOW_WEDGES as f32;
     let origin_x = rainbow_origin_offset();
 
-    let mut accessor = geometry.tree.accessor_mut(material);
+    let mut editor = VoxMaterialEditor { material, palette };
+    let mut accessor = geometry.tree.accessor_mut(&mut editor);
     for stripe in 0..RAINBOW_NUM_STRIPES {
         let r_inner = RAINBOW_INNER_RADIUS + stripe as f32 * RAINBOW_STRIPE_THICKNESS;
         let r_outer = r_inner + RAINBOW_STRIPE_THICKNESS;
@@ -431,14 +437,14 @@ fn setup_rainbow_demo(
 ) {
     // Paint the first wedge before the model is spawned so the BLAS builder
     // never sees empty geometry.
+    let palette = VoxPalette::colorful(allocator.clone()).expect("rainbow palette allocation");
     let mut geometry = VoxGeometry::new(allocator.clone(), 1.0);
     let mut material = VoxMaterial::new(allocator.clone());
-    paint_rainbow_wedge(&mut geometry, &mut material, 0);
+    paint_rainbow_wedge(&mut geometry, &mut material, &palette, 0);
     let collider = geometry.collider();
     let geometry = geometries.add(geometry);
     let material = materials.add(material);
-    let palette =
-        palettes.add(VoxPalette::colorful(allocator.clone()).expect("rainbow palette allocation"));
+    let palette = palettes.add(palette);
 
     let model_entity = commands
         .spawn_scene(bsn! {
@@ -486,12 +492,15 @@ fn update_rainbow_demo_system(
     mut demo: ResMut<RainbowDemo>,
     mut geometries: ResMut<Assets<VoxGeometry>>,
     mut materials: ResMut<Assets<VoxMaterial>>,
-
+    palettes: Res<Assets<VoxPalette>>,
     mut requesting_blas_rebuilds: Query<&mut VoxModelBLASRebuild>,
 ) {
     if !demo.timer.tick(time.delta()).just_finished() {
         return;
     }
+    let Some(palette) = palettes.get(&demo.palette) else {
+        return;
+    };
 
     if demo.progress >= RAINBOW_WEDGES {
         if demo.hold_remaining > 0 {
@@ -503,7 +512,7 @@ fn update_rainbow_demo_system(
         // `request_rebuild()` (below) like every other wedge does.
         let mut new_geometry = VoxGeometry::new(allocator.clone(), 1.0);
         let mut new_material = VoxMaterial::new(allocator.clone());
-        paint_rainbow_wedge(&mut new_geometry, &mut new_material, 0);
+        paint_rainbow_wedge(&mut new_geometry, &mut new_material, palette, 0);
         let collider = new_geometry.collider();
         commands
             .entity(demo.model_entity)
@@ -536,7 +545,7 @@ fn update_rainbow_demo_system(
         return;
     };
 
-    paint_rainbow_wedge(&mut geometry, &mut material, demo.progress);
+    paint_rainbow_wedge(&mut geometry, &mut material, palette, demo.progress);
     let collider = geometry.collider();
     commands
         .entity(demo.model_entity)
