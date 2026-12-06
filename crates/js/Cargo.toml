@@ -7,3 +7,8 @@ edition = "2024"
 # Pinned exactly: each major version follows a V8 release and changes the API.
 # The Bazel build downloads the same version's prebuilt V8 (third_party/v8).
 v8 = "=158.0.0"
+
+[lib]
+# A Rust dylib holding V8, so that the game and each test link V8 dynamically.
+# See the crate's documentation for what that asks of its code.
+crate-type = ["dylib"]

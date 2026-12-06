@@ -1,6 +1,18 @@
 //! The game's JavaScript engine, behind an API of its own so that the engine
 //! can differ by platform. The API follows what V8 can do. For now it is V8
 //! on every platform; JavaScriptCore is to back it on macOS.
+//!
+//! The crate is a Rust dylib with V8 inside, so code compiled into the crates
+//! that use it can't call V8: V8's own functions are hidden inside the dylib,
+//! and the `v8` crate's Rust and C++ halves call each other there. A function
+//! that calls V8 must therefore be compiled here, not where it's called: it
+//! can't be generic or `#[inline]`, and no V8 type can be in the API. A
+//! function that breaks this fails to link in the crate that calls it.
+
+/// The JavaScript engine's version, such as V8's `14.5.201.2`.
+pub fn engine_version() -> &'static str {
+    v8::V8::get_version()
+}
 
 #[cfg(test)]
 mod tests {

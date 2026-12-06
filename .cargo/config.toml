@@ -1,3 +1,17 @@
+[build]
+# Link Rust's standard library dynamically. dust_js is a Rust dylib, and a binary
+# that links one must share its standard library. Cargo would only do this for the
+# binaries that depend on dust_js, not for dust_js's own tests. The shared standard
+# library unwinds panics, so no profile can set `panic = "abort"`. `cargo run` and
+# `cargo test` find the standard library in the toolchain; VS Code's launch
+# configurations point the loader at it (.vscode/launch.json).
+rustflags = ["-C", "prefer-dynamic"]
+
 [env]
 BAZEL_BIN = { value = "bazel-bin", relative = true }
 REPOSITORY_NAME = ""
+# The prebuilt V8 the v8 crate links, and its bindings, as Bazel downloads them
+# (`bazel build //third_party/v8:cargo`), so that the crate's build script doesn't
+# download them itself.
+RUSTY_V8_ARCHIVE = { value = "bazel-bin/third_party/v8/cargo/rusty_v8", relative = true }
+RUSTY_V8_SRC_BINDING_PATH = { value = "bazel-bin/third_party/v8/cargo/src_binding.rs", relative = true }

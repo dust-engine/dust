@@ -10,8 +10,9 @@ Hybrid Bazel + Cargo build. Bazel is the primary build system.
 - **Run:** `bazel run -c opt //:dust`
 - **Cargo build:** `cargo build` (alternative, but Bazel handles shader compilation and asset bundling)
   - Build rust dependencies with bazel first
-    `bazel build //third_party/ffx:ffx_lpm_cpu //crates/pbr/shaders:pbr_module_layout_macro //:runtime_assets`
+    `bazel build //third_party/ffx:ffx_lpm_cpu //crates/pbr/shaders:pbr_module_layout_macro //:runtime_assets //third_party/v8:cargo`
     On macOS, add `//third_party:kosmickrisp` to the same command.
+  - Cargo links Rust's standard library dynamically (`-C prefer-dynamic` in `.cargo/config.toml`), as `dust_js`, a Rust dylib, needs; so no profile can set `panic = "abort"`. `cargo run` and `cargo test` find the toolchain's standard library; VS Code's launch configurations point the loader at it with `DYLD_FALLBACK_LIBRARY_PATH` (update the toolchain in `.vscode/launch.json` with `rust-toolchain.toml`).
 - **Run tests:** `cargo test` (vdb crate has dev-dependency on rand for tests)
 
 ### pumicite
@@ -66,6 +67,8 @@ To see the game, `screenshot .claude/shot.png` saves its next frame, tone-mapped
 
 - **`crates/dustctl/`** (`dustctl`) — Command-line client that runs console commands in a running game.
 
+- **`crates/js/`** (`dust_js`) — The game's JavaScript engine, behind an API of its own so that the engine can differ by platform. The API follows what V8 can do. It is V8 on every platform for now, through the `v8` crate (rusty_v8), pinned exactly; JavaScriptCore is to back it on macOS, and may use JSC's private API. It's a Rust dylib (`crate-type = ["dylib"]`, `rust_dylib_library`) with V8 inside, so the game and each test link V8 dynamically; the `v8` crate's Rust and C++ halves call each other, so both live in it. Code compiled into the crates that use it can't call V8, whose functions are hidden in the dylib, so a `dust_js` function that calls V8 can't be generic or `#[inline]`, and no V8 type is in its API; one that breaks this fails to link where it's called. A binary that uses it links Rust's standard library dynamically: under Bazel, set `link_std_dylib = True` on it; under cargo, every binary does (see "Build System"). It links the V8 the crate's release prebuilds rather than building V8, which the `rusty_v8` module extension (`third_party/v8/extensions.bzl`) downloads: under Bazel `third_party/v8` links it in place of the crate's build script, and under cargo `.cargo/config.toml` points the build script at the copy `//third_party/v8:cargo` puts in `bazel-bin`, so the build script doesn't download it. To move to another `v8` version, change the pin in `crates/js/Cargo.toml` and the version and `sha256`s in `third_party/v8/extensions.bzl` (the release's assets list their digests: `gh api repos/denoland/rusty_v8/releases/tags/v<version> --jq '.assets[] | "\(.name) \(.digest)"'`).
+
 - **`src/main.rs`** — Application entry point.
 
 ### Vulkan Layers
@@ -97,6 +100,7 @@ Shaders are written in Slang (`.slang` files) and compiled to SPIR-V via custom 
 - `slang_rs.BUILD.bazel` — shader-slang Rust bindings
 - `SHARC.BUILD.bazel` — NVIDIA SHaRC headers, included by shaders
 - `pumicite_cli.bzl` — Bazel macros for shader compilation rules
+- `v8/` — the prebuilt V8 static library and its Rust bindings, for each platform, that the `v8` crate links in place of its build script's download (downloaded by `extensions.bzl`), and (`:cargo`) their copies for cargo builds
 
 ## Known Issues
 

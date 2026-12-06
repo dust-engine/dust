@@ -1,0 +1,95 @@
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+# V8 as the v8 crate's own release builds it, which the crate links in place of the
+# static library its build script would download (see the `v8` annotation in
+# MODULE.bazel). The prebuilt libraries and their bindings are downloaded by MODULE.bazel,
+# one of each per platform.
+
+config_setting(
+    name = "macos_aarch64",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "windows_x86_64",
+    constraint_values = [
+        "@platforms//os:windows",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+alias(
+    name = "static_library",
+    actual = select({
+        ":macos_aarch64": "@rusty_v8_macos_aarch64//:librusty_v8.a",
+        ":linux_x86_64": "@rusty_v8_linux_x86_64//:librusty_v8.a",
+        ":windows_x86_64": "@rusty_v8_windows_x86_64//:rusty_v8.lib",
+    }),
+)
+
+cc_import(
+    name = "rusty_v8_import",
+    static_library = ":static_library",
+)
+
+# The library carries its own libc++, in a namespace of its own, so it needs no C++
+# standard library from the toolchain. On Windows it needs what the crate's build script
+# links besides: `winmm` and `dbghelp`, and the MSVC C++ runtime for libc++'s
+# `exception_ptr` (`msvcprt`, for the dynamic CRT Rust uses by default).
+cc_library(
+    name = "rusty_v8",
+    linkopts = select({
+        "@platforms//os:windows": [
+            "winmm.lib",
+            "dbghelp.lib",
+            "msvcprt.lib",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = [":rusty_v8_import"],
+)
+
+# The Rust bindings to the library's C++ functions, generated for each platform with the
+# library. The crate includes them from `RUSTY_V8_SRC_BINDING_PATH`.
+alias(
+    name = "src_binding",
+    actual = select({
+        ":macos_aarch64": "@rusty_v8_binding_macos_aarch64//file",
+        ":linux_x86_64": "@rusty_v8_binding_linux_x86_64//file",
+        ":windows_x86_64": "@rusty_v8_binding_windows_x86_64//file",
+    }),
+)
+
+# For cargo: the library and the bindings at fixed paths in bazel-bin, where
+# .cargo/config.toml points the v8 crate's build script (`RUSTY_V8_ARCHIVE`,
+# `RUSTY_V8_SRC_BINDING_PATH`), so that cargo doesn't download V8 itself. The build
+# script copies the library to the name the platform's linker expects.
+genrule(
+    name = "cargo",
+    srcs = [
+        ":static_library",
+        ":src_binding",
+    ],
+    outs = [
+        "cargo/rusty_v8",
+        "cargo/src_binding.rs",
+    ],
+    cmd = " && ".join([
+        "cp $(location :static_library) $(location cargo/rusty_v8)",
+        "cp $(location :src_binding) $(location cargo/src_binding.rs)",
+    ]),
+)

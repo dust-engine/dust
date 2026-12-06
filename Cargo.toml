@@ -102,6 +102,3 @@ debug = true
 
 [profile.dev.package.dust_vdb]
 opt-level = 3
-
-[profile.dev]
-panic = "abort"

@@ -118,6 +118,20 @@ crate.annotation(
     repositories = ["crates"],
     crate_features = ["inspector"],
 )
+
+# The v8 crate's build script downloads a prebuilt V8 into a directory above its
+# OUT_DIR, which Bazel doesn't keep. Bazel downloads the same release's library and
+# bindings instead (see "V8" below and third_party/v8).
+crate.annotation(
+    crate = "v8",
+    repositories = ["crates"],
+    gen_build_script = "off",
+    compile_data = ["@@//third_party/v8:src_binding"],
+    rustc_env = {
+        "RUSTY_V8_SRC_BINDING_PATH": "$(execpath @@//third_party/v8:src_binding)",
+    },
+    link_deps = ["@@//third_party/v8:rusty_v8"],
+)
 crate.from_cargo(
     cargo_lockfile = "//:Cargo.lock",
     isolated = False, # Reuses ~/.cargo making builds faster
@@ -170,4 +184,20 @@ new_git_repository(
     remote = "https://github.com/NVIDIA-RTX/SHARC.git",
     commit = "4e21b585c33c83d723ca9a1e11bbb1090d145793",  # v1.8.3
     build_file = "//third_party:SHARC.BUILD.bazel",
+)
+
+# -----------------------------------------------------------------------------
+# V8, as the v8 crate's release prebuilds it (see crates/js and third_party/v8):
+# the static library and its Rust bindings, for each platform. The version and
+# the sha256s are in third_party/v8/extensions.bzl.
+# -----------------------------------------------------------------------------
+rusty_v8 = use_extension("//third_party/v8:extensions.bzl", "rusty_v8")
+use_repo(
+    rusty_v8,
+    "rusty_v8_binding_linux_x86_64",
+    "rusty_v8_binding_macos_aarch64",
+    "rusty_v8_binding_windows_x86_64",
+    "rusty_v8_linux_x86_64",
+    "rusty_v8_macos_aarch64",
+    "rusty_v8_windows_x86_64",
 )
