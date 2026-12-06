@@ -1,0 +1,9 @@
+[package]
+name = "dust_js"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Pinned exactly: each major version follows a V8 release and changes the API.
+# The Bazel build downloads the same version's prebuilt V8 (third_party/v8).
+v8 = "=158.0.0"
