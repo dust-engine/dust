@@ -99,3 +99,22 @@ fn refuses_another_runtimes_context() {
     let context = other.new_context();
     let _ = runtime.eval(&context, "1");
 }
+
+/// Rust runs in a context with `enter`, which returns what it returns, and
+/// puts values on the context's globals.
+#[test]
+fn enters_contexts() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    assert_eq!(
+        runtime.enter(&context, |cx| cx.number(1.5).as_number()),
+        Some(1.5)
+    );
+    runtime
+        .enter(&context, |cx| {
+            let answer = cx.number(42.0);
+            cx.set_global("answer", answer)
+        })
+        .unwrap();
+    assert_eq!(runtime.eval(&context, "answer").unwrap(), "42");
+}

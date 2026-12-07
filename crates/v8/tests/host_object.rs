@@ -1,0 +1,452 @@
+//! Host objects, implemented here, outside the dust_v8 dylib, which calls
+//! them.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use dust_v8::{HostObject, Key, Runtime, Scope, Thrown, Value};
+
+/// Answers some properties, and leaves the others to the object.
+struct Answers;
+
+impl HostObject for Answers {
+    fn get<'s>(
+        &self,
+        cx: &mut Scope<'s, '_>,
+        key: Key<'_>,
+    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+        Ok(Some(match key {
+            Key::Name("answer") => cx.number(42.0),
+            Key::Name("greeting") => cx.string("héllo")?,
+            Key::Name("nothing") => cx.undefined(),
+            Key::Name("bad") => return Err(cx.type_error("bad property")),
+            Key::Name("panic") => panic!("no answer"),
+            Key::Index(index @ 0..3) => cx.number(f64::from(index * 2)),
+            _ => return Ok(None),
+        }))
+    }
+
+    fn keys<'s>(&self, _: &mut Scope<'s, '_>) -> Result<Vec<String>, Thrown<'s>> {
+        Ok(["0", "1", "2", "answer", "greeting"]
+            .map(String::from)
+            .into())
+    }
+}
+
+/// A value a script set, as Rust sees it.
+#[derive(Clone, Debug, PartialEq)]
+enum Stored {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Other,
+}
+
+/// Keeps the properties scripts set on it, except those whose names start
+/// with `_`, which it leaves to the object.
+#[derive(Default)]
+struct Store(Rc<RefCell<BTreeMap<String, Stored>>>);
+
+fn key_text(key: Key) -> String {
+    match key {
+        Key::Name(name) => name.to_owned(),
+        Key::Index(index) => index.to_string(),
+    }
+}
+
+impl HostObject for Store {
+    fn get<'s>(
+        &self,
+        cx: &mut Scope<'s, '_>,
+        key: Key<'_>,
+    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+        let Some(stored) = self.0.borrow().get(&key_text(key)).cloned() else {
+            return Ok(None);
+        };
+        Ok(Some(match stored {
+            Stored::Undefined => cx.undefined(),
+            Stored::Null => cx.null(),
+            Stored::Bool(value) => cx.boolean(value),
+            Stored::Number(value) => cx.number(value),
+            Stored::String(value) => cx.string(&value)?,
+            Stored::Other => return Err(cx.error("can't keep that")),
+        }))
+    }
+
+    fn set<'s>(
+        &self,
+        cx: &mut Scope<'s, '_>,
+        key: Key<'_>,
+        value: Value<'s>,
+    ) -> Result<bool, Thrown<'s>> {
+        if let Key::Name(name) = key
+            && name.starts_with('_')
+        {
+            return Ok(false);
+        }
+        if key == Key::Name("bad") {
+            return Err(cx.range_error("not here"));
+        }
+        let stored = if value.is_undefined() {
+            Stored::Undefined
+        } else if value.is_null() {
+            Stored::Null
+        } else if let Some(value) = value.as_bool() {
+            Stored::Bool(value)
+        } else if let Some(value) = value.as_number() {
+            Stored::Number(value)
+        } else if let Some(value) = value.as_string(cx) {
+            Stored::String(value)
+        } else {
+            Stored::Other
+        };
+        self.0.borrow_mut().insert(key_text(key), stored);
+        Ok(true)
+    }
+
+    fn keys<'s>(&self, _: &mut Scope<'s, '_>) -> Result<Vec<String>, Thrown<'s>> {
+        Ok(self.0.borrow().keys().cloned().collect())
+    }
+}
+
+/// Makes a new host object each time a script reads its `child`, and counts
+/// those it makes, and those dropped, itself included.
+struct Maker {
+    made: Rc<Cell<usize>>,
+    dropped: Rc<Cell<usize>>,
+}
+
+impl HostObject for Maker {
+    fn get<'s>(
+        &self,
+        cx: &mut Scope<'s, '_>,
+        key: Key<'_>,
+    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+        if key != Key::Name("child") {
+            return Ok(None);
+        }
+        self.made.set(self.made.get() + 1);
+        let child = Maker {
+            made: self.made.clone(),
+            dropped: self.dropped.clone(),
+        };
+        Ok(Some(cx.object(child)))
+    }
+}
+
+impl Drop for Maker {
+    fn drop(&mut self) {
+        self.dropped.set(self.dropped.get() + 1);
+    }
+}
+
+/// A script reads a host object's properties; those it doesn't answer are
+/// the object's own, and its prototype's.
+#[test]
+fn gets_properties() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    runtime
+        .enter(&context, |cx| {
+            let host = cx.object(Answers);
+            cx.set_global("host", host)
+        })
+        .unwrap();
+    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    assert_eq!(eval("host.answer"), "42");
+    assert_eq!(eval("host['greeting']"), "héllo");
+    assert_eq!(eval("host[1] + host['2']"), "6");
+    assert_eq!(eval("host.nothing"), "undefined");
+    assert_eq!(eval("'nothing' in host"), "true");
+    assert_eq!(eval("host.missing"), "undefined");
+    assert_eq!(eval("host[3]"), "undefined");
+    assert_eq!(eval("typeof host.toString"), "function");
+    assert_eq!(eval("host[Symbol.iterator]"), "undefined");
+}
+
+/// What a script sets on a host object reaches it as Rust values, and those
+/// it doesn't take become the object's own properties.
+#[test]
+fn sets_properties() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let store = Store::default();
+    let stored = store.0.clone();
+    runtime
+        .enter(&context, |cx| {
+            let store = cx.object(store);
+            cx.set_global("store", store)
+        })
+        .unwrap();
+    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    eval(
+        "store.u = undefined; store.z = null; store.b = true; store.n = 1.5; \
+         store.s = 'é'; store.o = {}; store[0] = 7; store._own = 'mine'",
+    );
+    assert_eq!(
+        *stored.borrow(),
+        BTreeMap::from([
+            ("0".to_owned(), Stored::Number(7.0)),
+            ("b".to_owned(), Stored::Bool(true)),
+            ("n".to_owned(), Stored::Number(1.5)),
+            ("o".to_owned(), Stored::Other),
+            ("s".to_owned(), Stored::String("é".to_owned())),
+            ("u".to_owned(), Stored::Undefined),
+            ("z".to_owned(), Stored::Null),
+        ])
+    );
+    assert_eq!(
+        eval("JSON.stringify([store.z, store.b, store.n, store.s, store[0], store.u])"),
+        r#"[null,true,1.5,"é",7,null]"#
+    );
+    assert_eq!(eval("store._own"), "mine");
+    assert_eq!(
+        eval("Object.getOwnPropertyNames(store).includes('_own')"),
+        "true"
+    );
+}
+
+/// `Object.keys` lists the keys a host object gives, with its ordinary
+/// properties.
+#[test]
+fn lists_keys() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    runtime
+        .enter(&context, |cx| {
+            let host = cx.object(Answers);
+            cx.set_global("host", host)
+        })
+        .unwrap();
+    runtime
+        .enter(&context, |cx| {
+            let store = cx.object(Store::default());
+            cx.set_global("store", store)
+        })
+        .unwrap();
+    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    assert_eq!(
+        eval("JSON.stringify(Object.keys(host))"),
+        r#"["0","1","2","answer","greeting"]"#
+    );
+    assert_eq!(
+        eval("JSON.stringify(host)"),
+        r#"{"0":0,"1":2,"2":4,"answer":42,"greeting":"héllo"}"#
+    );
+    eval("store.a = 1; store[1] = 2; store._own = 3");
+    // Indices, then the object's own names, then the host object's.
+    assert_eq!(
+        eval("JSON.stringify(Object.keys(store))"),
+        r#"["1","_own","a"]"#
+    );
+}
+
+/// What a host object throws reaches the script, as does a panic, as an
+/// `Error`; the runtime is still usable after either.
+#[test]
+fn throws_to_scripts() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    runtime
+        .enter(&context, |cx| {
+            let host = cx.object(Answers);
+            cx.set_global("host", host)
+        })
+        .unwrap();
+    runtime
+        .enter(&context, |cx| {
+            let store = cx.object(Store::default());
+            cx.set_global("store", store)
+        })
+        .unwrap();
+    let mut eval = |source| runtime.eval(&context, source);
+    assert_eq!(eval("host.bad").unwrap_err(), "TypeError: bad property");
+    assert_eq!(
+        eval("try { host.bad } catch (error) { error instanceof TypeError }").unwrap(),
+        "true"
+    );
+    assert_eq!(eval("store.bad = 1").unwrap_err(), "RangeError: not here");
+    assert_eq!(
+        eval("store.o = {}; store.o").unwrap_err(),
+        "Error: can't keep that"
+    );
+    assert_eq!(
+        eval("host.panic").unwrap_err(),
+        "Error: panicked: no answer"
+    );
+    assert_eq!(eval("host.answer").unwrap(), "42");
+}
+
+/// A host object is dropped once scripts can't reach it, and those left are
+/// dropped with the runtime.
+#[test]
+fn drops_unreachable_objects() {
+    let made = Rc::new(Cell::new(0));
+    let dropped = Rc::new(Cell::new(0));
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let maker = Maker {
+        made: made.clone(),
+        dropped: dropped.clone(),
+    };
+    runtime
+        .enter(&context, |cx| {
+            let maker = cx.object(maker);
+            cx.set_global("maker", maker)
+        })
+        .unwrap();
+    runtime
+        .eval(
+            &context,
+            "for (let i = 0; i < 100; i++) maker.child; \
+             globalThis.kept = maker.child.child; 0",
+        )
+        .unwrap();
+    assert_eq!(made.get(), 102);
+    assert_eq!(dropped.get(), 0);
+    runtime.collect_garbage();
+    assert_eq!(dropped.get(), 101);
+    runtime.eval(&context, "delete globalThis.kept").unwrap();
+    runtime.collect_garbage();
+    assert_eq!(dropped.get(), 102);
+    drop(runtime);
+    assert_eq!(dropped.get(), 103);
+    drop(context);
+}
+
+/// A host object made in a script outlives the call that made it, as a
+/// property of another object.
+#[test]
+fn keeps_reachable_objects() {
+    let made = Rc::new(Cell::new(0));
+    let dropped = Rc::new(Cell::new(0));
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let maker = Maker {
+        made: made.clone(),
+        dropped: dropped.clone(),
+    };
+    runtime
+        .enter(&context, |cx| {
+            let maker = cx.object(maker);
+            cx.set_global("maker", maker)
+        })
+        .unwrap();
+    runtime
+        .eval(&context, "var children = [maker.child, maker.child]")
+        .unwrap();
+    runtime.collect_garbage();
+    assert_eq!(dropped.get(), 0);
+    assert_eq!(
+        runtime
+            .eval(&context, "children[1].child === children[1].child")
+            .unwrap(),
+        "false"
+    );
+}
+
+/// A global is only its context's, and replaces what was there unless a
+/// script has fixed it.
+#[test]
+fn sets_globals_per_context() {
+    let mut runtime = Runtime::new();
+    let console = runtime.new_context();
+    let plugin = runtime.new_context();
+    runtime
+        .enter(&console, |cx| {
+            let host = cx.object(Answers);
+            cx.set_global("host", host)
+        })
+        .unwrap();
+    assert_eq!(runtime.eval(&console, "typeof host").unwrap(), "object");
+    assert_eq!(runtime.eval(&plugin, "typeof host").unwrap(), "undefined");
+    assert_eq!(
+        runtime
+            .eval(&console, "Object.keys(globalThis).includes('host')")
+            .unwrap(),
+        "false"
+    );
+    runtime.eval(&plugin, "var host = 1").unwrap();
+    assert_eq!(
+        runtime
+            .enter(&plugin, |cx| {
+                let host = cx.object(Answers);
+                cx.set_global("host", host)
+            })
+            .unwrap_err(),
+        "globalThis.host can't be replaced"
+    );
+    runtime.eval(&console, "host = 1").unwrap();
+    runtime
+        .enter(&console, |cx| {
+            let host = cx.object(Answers);
+            cx.set_global("host", host)
+        })
+        .unwrap();
+    assert_eq!(runtime.eval(&console, "host.answer").unwrap(), "42");
+}
+
+/// Dropping a runtime drops all its host objects, those scripts could still
+/// reach and those they couldn't.
+#[test]
+fn drops_objects_with_the_runtime() {
+    let made = Rc::new(Cell::new(0));
+    let dropped = Rc::new(Cell::new(0));
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let maker = Maker {
+        made: made.clone(),
+        dropped: dropped.clone(),
+    };
+    runtime
+        .enter(&context, |cx| {
+            let maker = cx.object(maker);
+            cx.set_global("maker", maker)
+        })
+        .unwrap();
+    runtime
+        .eval(
+            &context,
+            "for (let i = 0; i < 1000; i++) maker.child; var kept = maker.child",
+        )
+        .unwrap();
+    drop(runtime);
+    assert_eq!(made.get(), 1001);
+    assert_eq!(dropped.get(), 1002);
+}
+
+/// The host objects an ordinary collection frees, rather than
+/// `collect_garbage`'s, are dropped when the runtime runs its tasks: their
+/// finalizers wait in its queue.
+#[test]
+fn drops_freed_objects_when_running_tasks() {
+    let made = Rc::new(Cell::new(0));
+    let dropped = Rc::new(Cell::new(0));
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let maker = Maker {
+        made: made.clone(),
+        dropped: dropped.clone(),
+    };
+    runtime
+        .enter(&context, |cx| {
+            let maker = cx.object(maker);
+            cx.set_global("maker", maker)
+        })
+        .unwrap();
+    // Enough to have V8 collect on its own.
+    runtime
+        .eval(&context, "for (let i = 0; i < 100000; i++) maker.child; 0")
+        .unwrap();
+    let before = dropped.get();
+    runtime.run_tasks();
+    assert!(
+        dropped.get() > before,
+        "{before} of {} dropped before running tasks, {} after",
+        made.get(),
+        dropped.get()
+    );
+}

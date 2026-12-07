@@ -5,17 +5,21 @@
 //! a runtime only on the thread that made it, so systems reach it with
 //! `NonSend<Runtime>` or `NonSendMut<Runtime>`, which Bevy runs on the thread
 //! that runs the app. That is the thread that builds its plugins, and so makes
-//! the runtime.
+//! the runtime. Every frame, it runs the tasks V8 has queued for that thread
+//! ([`Runtime::run_tasks`]), such as dropping the host objects the garbage
+//! collector has freed.
 
 use bevy::prelude::*;
 pub use dust_v8::{Context, Runtime};
 
-/// Puts a [`Runtime`] in the world, as a NonSend resource.
+/// Puts a [`Runtime`] in the world, as a NonSend resource, and runs its
+/// queued tasks every frame.
 pub struct JsPlugin;
 
 impl Plugin for JsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_non_send::<Runtime>();
+        app.init_non_send::<Runtime>()
+            .add_systems(Last, |mut runtime: NonSendMut<Runtime>| runtime.run_tasks());
     }
 }
 

@@ -30,3 +30,19 @@ rust_test(
     link_std_dylib = True,
     deps = [":dust_v8"],
 )
+
+rust_test(
+    name = "host_object_test",
+    srcs = ["tests/host_object.rs"],
+    edition = "2024",
+    link_std_dylib = True,
+    deps = [":dust_v8"],
+)
+
+rust_test(
+    name = "function_test",
+    srcs = ["tests/function.rs"],
+    edition = "2024",
+    link_std_dylib = True,
+    deps = [":dust_v8"],
+)
