@@ -46,3 +46,11 @@ rust_test(
     link_std_dylib = True,
     deps = [":dust_v8"],
 )
+
+rust_test(
+    name = "object_test",
+    srcs = ["tests/object.rs"],
+    edition = "2024",
+    link_std_dylib = True,
+    deps = [":dust_v8"],
+)

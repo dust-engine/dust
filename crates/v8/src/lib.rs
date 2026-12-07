@@ -22,6 +22,9 @@
 //! Rust's, which the crates that use this one implement; and through
 //! functions made of Rust closures ([`Scope::function`]). The garbage
 //! collector drops both with their JavaScript objects.
+//!
+//! Rust reads the values scripts pass it, objects and arrays among them
+//! ([`Object`], [`Array`]), without converting them.
 
 mod host;
 
@@ -191,6 +194,15 @@ pub struct Value<'s>(v8::Local<'s, v8::Value>);
 /// What a host object throws: an exception for the script that called it.
 pub struct Thrown<'s>(v8::Local<'s, v8::Value>);
 
+/// A JavaScript object, which may be an array, a function or a host object,
+/// for as long as the [`Scope`] it came from.
+#[derive(Clone, Copy)]
+pub struct Object<'s>(v8::Local<'s, v8::Object>);
+
+/// A JavaScript array, for as long as the [`Scope`] it came from.
+#[derive(Clone, Copy)]
+pub struct Array<'s>(v8::Local<'s, v8::Array>);
+
 impl<'s> Value<'s> {
     pub fn is_undefined(self) -> bool {
         self.0.is_undefined()
@@ -212,12 +224,97 @@ impl<'s> Value<'s> {
             .map(|number| number.value())
     }
 
+    /// The value if it's an object, which may be an array, a function or a
+    /// host object, without converting it.
+    pub fn as_object(self) -> Option<Object<'s>> {
+        v8::Local::<v8::Object>::try_from(self.0).ok().map(Object)
+    }
+
+    /// The value if it's an array, without converting it.
+    pub fn as_array(self) -> Option<Array<'s>> {
+        v8::Local::<v8::Array>::try_from(self.0).ok().map(Array)
+    }
+
     /// The value if it's a string, without converting it. A lone surrogate
     /// becomes U+FFFD.
     pub fn as_string(self, cx: &mut Scope<'s, '_>) -> Option<String> {
         v8::Local::<v8::String>::try_from(self.0)
             .ok()
             .map(|string| string.to_rust_string_lossy(&cx.0))
+    }
+}
+
+// Reading an object can run code, a script's (a getter, or a proxy's trap) or
+// Rust's (a host object's interceptor), which can throw. Each read runs in a
+// `TryCatch`, so what it throws becomes the `Thrown` it returns, which Rust
+// can throw on or ignore: an exception left pending in V8 would be thrown to
+// the script even if Rust ignored it. V8 fails a read only by throwing, as
+// nothing terminates scripts.
+
+impl<'s> Object<'s> {
+    /// `object[key]`, which is `undefined` if it has no such property, or
+    /// what reading it throws.
+    pub fn get(self, cx: &mut Scope<'s, '_>, key: &str) -> Result<Value<'s>, Thrown<'s>> {
+        let key = cx.string(key)?;
+        v8::tc_scope!(let scope, &mut cx.0);
+        match self.0.get(scope, key.0) {
+            Some(value) => Ok(Value(value)),
+            None => Err(Thrown(
+                scope.exception().unwrap(),
+            )),
+        }
+    }
+
+    /// `Object.keys(object)`: its own enumerable keys that aren't symbols, an
+    /// index as its digits, or what listing them throws, as a proxy's
+    /// `ownKeys` trap can.
+    pub fn keys(self, cx: &mut Scope<'s, '_>) -> Result<Vec<String>, Thrown<'s>> {
+        v8::tc_scope!(let scope, &mut cx.0);
+        let args = v8::GetPropertyNamesArgs {
+            mode: v8::KeyCollectionMode::OwnOnly,
+            property_filter: v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS,
+            index_filter: v8::IndexFilter::IncludeIndices,
+            key_conversion: v8::KeyConversionMode::ConvertToString,
+        };
+        let Some(keys) = self.0.get_own_property_names(scope, args) else {
+            return Err(Thrown(
+                scope.exception().unwrap(),
+            ));
+        };
+        // A new array of strings, which reading runs no code for.
+        Ok((0..keys.length())
+            .map(|index| {
+                keys.get_index(scope, index)
+                    .unwrap()
+                    .to_rust_string_lossy(scope)
+            })
+            .collect())
+    }
+}
+
+impl<'s> Array<'s> {
+    pub fn len(self) -> u32 {
+        self.0.length()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// `array[index]`, which is `undefined` past its end or at a hole, or what
+    /// reading it throws.
+    pub fn get(self, cx: &mut Scope<'s, '_>, index: u32) -> Result<Value<'s>, Thrown<'s>> {
+        v8::tc_scope!(let scope, &mut cx.0);
+        match self.0.get_index(scope, index) {
+            Some(value) => Ok(Value(value)),
+            None => Err(Thrown(
+                scope.exception().unwrap(),
+            )),
+        }
+    }
+
+    pub fn as_object(self) -> Object<'s> {
+        Object(self.0.into())
     }
 }
 
@@ -302,7 +399,7 @@ impl<'s, 'i> Scope<'s, 'i> {
             .get_current_context()
             .global(scope)
             .define_own_property(scope, key.into(), value.0, v8::PropertyAttribute::DONT_ENUM)
-            .expect("defining a property of a global object doesn't throw");
+            .unwrap();
         if defined {
             Ok(())
         } else {

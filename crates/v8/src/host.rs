@@ -110,7 +110,7 @@ impl<'s> Scope<'s, '_> {
         // memory.
         let wrapper = template
             .new_instance(scope)
-            .expect("an object of a host object template is always made");
+            .unwrap();
         wrapper.set_aligned_pointer_in_internal_field(0, host.as_ptr().cast(), HOST_TAG);
         // SAFETY: the caller's. Only `wrapper`'s internal field points to
         // `host`.
@@ -145,7 +145,7 @@ impl<'s> Scope<'s, '_> {
             let args =
                 v8::FunctionCallbackArguments::from_function_callback_info(unsafe { &*info });
             let host = v8::Local::<v8::External>::try_from(args.data())
-                .expect("a function's data is its `HostObjectData`")
+                .unwrap()
                 .value();
             let values = (0..args.length()).map(|i| Value(args.get(i))).collect();
             (host.cast_const().cast(), values)
@@ -226,7 +226,7 @@ impl<'s> Scope<'s, '_> {
             .data(data.into())
             .constructor_behavior(v8::ConstructorBehavior::Throw)
             .build(scope)
-            .expect("a function is always made");
+            .unwrap();
         // SAFETY: the caller's. Only `function`'s data points to `host`.
         unsafe { adopt(scope, function.into(), host, drop) };
         Value(function.into())
@@ -247,7 +247,7 @@ impl<'s> Value<'s> {
             let scope = &cx.0;
             let templates = scope
                 .get_slot::<HostTemplates>()
-                .expect("the runtime keeps its host object templates");
+                .unwrap();
             // A type without a template has no objects.
             let class = v8::Local::new(scope, templates.0.get(&type_id)?);
             if !class.has_instance(value) {
@@ -419,7 +419,7 @@ fn template<'s>(
 
     let templates = scope
         .get_slot::<HostTemplates>()
-        .expect("the runtime keeps its host object templates");
+        .unwrap();
     if let Some(template) = templates.0.get(&ty.type_id) {
         return v8::Local::new(scope, template);
     }
@@ -447,7 +447,7 @@ fn template<'s>(
     let global = v8::Global::new(scope, class);
     scope
         .get_slot_mut::<HostTemplates>()
-        .expect("the runtime keeps its host object templates")
+        .unwrap()
         .0
         .insert(ty.type_id, global);
     class
