@@ -2,12 +2,13 @@
 //! JavaScript functions made of Rust closures.
 //!
 //! Each type of host object has a template of its own, made with its first
-//! object, whose interceptors are generic functions here, for the type: V8
-//! calls them for the type's objects, and they call the type's [`HostObject`]
-//! methods. Being generic, they're compiled where the type is, so they reach
-//! V8 only through functions compiled here: a `Frame` opens and closes the
-//! callback's scope, and the functions beside them read V8's arguments and
-//! return to it.
+//! object: a class named for the type, which tells its objects from others
+//! ([`Value::as_host`]), and whose interceptors are generic functions here,
+//! for the type: V8 calls them for the type's objects, and they call the
+//! type's [`HostObject`] methods. Being generic, they're compiled where the
+//! type is, so they reach V8 only through functions compiled here: a `Frame`
+//! opens and closes the callback's scope, and the functions beside them read
+//! V8's arguments and return to it.
 //!
 //! A function made of a closure works the same way, with one callback,
 //! generic over the closure's type, for each type of closure.
@@ -102,10 +103,11 @@ impl<'s> Scope<'s, '_> {
         host: NonNull<()>, // Pointer to HostObjectData<T>
     ) -> Value<'s> {
         let scope = &mut self.0;
-        let template = template(scope, ty);
-        // A host object template has no constructor and no properties, so
-        // making an object of one only allocates it, which doesn't fail: V8
-        // crashes when it runs out of memory.
+        let template = template(scope, ty).instance_template(scope);
+        // Neither a host object template nor its class's constructor has
+        // properties or a prototype template to make, so making an object of
+        // it only allocates, which doesn't fail: V8 crashes when it runs out of
+        // memory.
         let wrapper = template
             .new_instance(scope)
             .expect("an object of a host object template is always made");
@@ -228,6 +230,40 @@ impl<'s> Scope<'s, '_> {
         // SAFETY: the caller's. Only `function`'s data points to `host`.
         unsafe { adopt(scope, function.into(), host, drop) };
         Value(function.into())
+    }
+}
+
+impl<'s> Value<'s> {
+    /// The value if it's a host object of the type `T`, which it keeps for
+    /// as long as the scope.
+    pub fn as_host<T: HostObject>(self, cx: &mut Scope<'s, '_>) -> Option<&'s T> {
+        /// The `HostObjectData` of `value`, if it's a host object of the
+        /// type `type_id`.
+        fn host_data(
+            cx: &mut Scope,
+            value: v8::Local<v8::Value>,
+            type_id: TypeId,
+        ) -> Option<NonNull<()>> {
+            let scope = &cx.0;
+            let templates = scope
+                .get_slot::<HostTemplates>()
+                .expect("the runtime keeps its host object templates");
+            // A type without a template has no objects.
+            let class = v8::Local::new(scope, templates.0.get(&type_id)?);
+            if !class.has_instance(value) {
+                return None;
+            }
+            let object = v8::Local::<v8::Object>::try_from(value).ok()?;
+            // SAFETY: an object of a host object template has a pointer with
+            // this tag in its internal field, or none, if a script made it.
+            let host = unsafe { object.get_aligned_pointer_from_internal_field(0, HOST_TAG) };
+            NonNull::new(host.cast_mut().cast())
+        }
+
+        let host = host_data(cx, self.0, TypeId::of::<T>())?;
+        // SAFETY: `host` is the `HostObjectData<T>` of the object `self` is,
+        // which the scope keeps.
+        Some(unsafe { &(*host.as_ptr().cast::<HostObjectData<T>>()).data })
     }
 }
 
@@ -360,22 +396,40 @@ fn catch<'s, 'i, R>(
 /// A runtime's host object templates, by their types, in a slot of its
 /// isolate, where [`Scope::object`] reaches them.
 #[derive(Default)]
-pub(crate) struct HostTemplates(HashMap<TypeId, v8::Global<v8::ObjectTemplate>>);
+pub(crate) struct HostTemplates(HashMap<TypeId, v8::Global<v8::FunctionTemplate>>);
 
-/// The template of the host objects of the type `ty`, made the first time:
-/// one internal field, which points to an object's `HostObjectData`, and the
-/// type's interceptors.
+/// The template of the host objects of the type `ty`, made the first time: a
+/// class named for the type, whose objects have one internal field, which
+/// points to an object's `HostObjectData`, and the type's interceptors.
 fn template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ty: &HostType,
-) -> v8::Local<'s, v8::ObjectTemplate> {
+) -> v8::Local<'s, v8::FunctionTemplate> {
+    /// The class's constructor, which a script reaches as `constructor`:
+    /// only Rust makes host objects, as `new` would make one without its
+    /// `HostObjectData`.
+    fn illegal_constructor<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        _: v8::FunctionCallbackArguments<'s>,
+        _: v8::ReturnValue<'s, v8::Value>,
+    ) {
+        let error = Scope::wrap(scope).type_error("Illegal constructor");
+        scope.throw_exception(error.0);
+    }
+
     let templates = scope
         .get_slot::<HostTemplates>()
         .expect("the runtime keeps its host object templates");
     if let Some(template) = templates.0.get(&ty.type_id) {
         return v8::Local::new(scope, template);
     }
-    let template = v8::ObjectTemplate::new(scope);
+    let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
+    // The type's own name, without its path or generic arguments.
+    let name = (ty.name)();
+    let name = name.split('<').next().unwrap_or(name);
+    let name = name.rsplit("::").next().unwrap_or(name);
+    class.set_class_name(v8::String::new(scope, name).unwrap());
+    let template = class.instance_template(scope);
     template.set_internal_field_count(1);
     template.set_named_property_handler(
         v8::NamedPropertyHandlerConfiguration::new()
@@ -390,19 +444,21 @@ fn template<'s>(
             .setter_raw(ty.indexed_set)
             .enumerator_raw(ty.indexed_keys),
     );
-    let global = v8::Global::new(scope, template);
+    let global = v8::Global::new(scope, class);
     scope
         .get_slot_mut::<HostTemplates>()
         .expect("the runtime keeps its host object templates")
         .0
         .insert(ty.type_id, global);
-    template
+    class
 }
 
 /// A type of host object, as this needs it: its interceptors, and how to
 /// drop a `HostObjectData` of it.
 struct HostType {
     type_id: TypeId,
+    /// The type's name, as `std::any::type_name` gives it.
+    name: fn() -> &'static str,
     named_get: v8::NamedPropertyGetterCallback,
     named_set: v8::NamedPropertySetterCallback,
     named_keys: v8::NamedPropertyEnumeratorCallback,
@@ -643,6 +699,7 @@ impl HostType {
         const {
             &HostType {
                 type_id: TypeId::of::<T>(),
+                name: std::any::type_name::<T>,
                 named_get: named_get::<T>,
                 named_set: named_set::<T>,
                 named_keys: named_keys::<T>,

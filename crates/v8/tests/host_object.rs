@@ -450,3 +450,87 @@ fn drops_freed_objects_when_running_tasks() {
         dropped.get()
     );
 }
+
+/// A host object with nothing but a number, which Rust reads back.
+struct Tag(u32);
+
+impl HostObject for Tag {}
+
+/// Rust recognizes its host objects among the values a script passes it, by
+/// their types, and reads them; anything else isn't one.
+#[test]
+fn recognizes_host_objects() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let maker = Maker {
+        made: Rc::default(),
+        dropped: Rc::default(),
+    };
+    runtime
+        .enter(&context, |cx| {
+            let host = cx.object(Answers);
+            cx.set_global("host", host)?;
+            let store = cx.object(Store::default());
+            cx.set_global("store", store)?;
+            let maker = cx.object(maker);
+            cx.set_global("maker", maker)?;
+            let tag = cx.object(Tag(7));
+            cx.set_global("tag", tag)?;
+            let which = cx.function(|cx, args| {
+                let value = args.first().copied().unwrap_or_else(|| cx.undefined());
+                let kind = if value.as_host::<Answers>(cx).is_some() {
+                    "answers".to_owned()
+                } else if value.as_host::<Store>(cx).is_some() {
+                    "store".to_owned()
+                } else if value.as_host::<Maker>(cx).is_some() {
+                    "maker".to_owned()
+                } else if let Some(tag) = value.as_host::<Tag>(cx) {
+                    format!("tag {}", tag.0)
+                } else {
+                    "none".to_owned()
+                };
+                cx.string(&kind)
+            });
+            cx.set_global("which", which)
+        })
+        .unwrap();
+    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    assert_eq!(eval("which(host)"), "answers");
+    assert_eq!(eval("which(store)"), "store");
+    assert_eq!(eval("which(maker.child)"), "maker");
+    assert_eq!(eval("which(tag)"), "tag 7");
+    assert_eq!(eval("which(which)"), "none");
+    assert_eq!(eval("which({})"), "none");
+    assert_eq!(eval("which(1)"), "none");
+    assert_eq!(eval("which()"), "none");
+    assert_eq!(eval("which(Object.create(host))"), "none");
+}
+
+/// A host object's class is named for its type, and only Rust makes its
+/// objects.
+#[test]
+fn names_classes() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    runtime
+        .enter(&context, |cx| {
+            let tag = cx.object(Tag(1));
+            cx.set_global("tag", tag)
+        })
+        .unwrap();
+    let mut eval = |source| runtime.eval(&context, source);
+    assert_eq!(eval("tag").unwrap(), "#<Tag>");
+    assert_eq!(eval("tag.constructor.name").unwrap(), "Tag");
+    assert_eq!(
+        eval("new tag.constructor()").unwrap_err(),
+        "TypeError: Illegal constructor"
+    );
+    assert_eq!(
+        eval("tag.constructor()").unwrap_err(),
+        "TypeError: Illegal constructor"
+    );
+    assert_eq!(
+        eval("Reflect.construct(tag.constructor, [])").unwrap_err(),
+        "TypeError: Illegal constructor"
+    );
+}
