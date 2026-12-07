@@ -187,7 +187,7 @@ new_git_repository(
 )
 
 # -----------------------------------------------------------------------------
-# V8, as the v8 crate's release prebuilds it (see crates/js and third_party/v8):
+# V8, as the v8 crate's release prebuilds it (see crates/v8 and third_party/v8):
 # the static library and its Rust bindings, for each platform. The version and
 # the sha256s are in third_party/v8/extensions.bzl.
 # -----------------------------------------------------------------------------

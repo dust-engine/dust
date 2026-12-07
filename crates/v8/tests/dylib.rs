@@ -1,8 +1,8 @@
-//! dust_js as other crates use it: through its dylib.
+//! dust_v8 as other crates use it: through its dylib.
 
-use dust_js::Runtime;
+use dust_v8::Runtime;
 
-/// A function of dust_js's reaches V8 inside the dylib.
+/// A function of dust_v8's reaches V8 inside the dylib.
 #[test]
 fn reports_the_engine_version() {
     let version = Runtime::version();

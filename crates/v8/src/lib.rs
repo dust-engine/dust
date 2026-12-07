@@ -99,7 +99,7 @@ impl Default for Runtime {
 }
 
 // `Runtime` and `Context` drop their V8 handles by hand, so that the code that
-// destroys them is compiled here, in the dust_js dylib, not in whichever crate
+// destroys them is compiled here, in the dust_v8 dylib, not in whichever crate
 // drops them.
 
 impl Drop for Runtime {

@@ -12,8 +12,8 @@ cargo_toml_env_vars(
 # A Rust dylib holding V8 (see src/lib.rs). It links the standard library dynamically,
 # so a binary that uses it must too: set `link_std_dylib = True` on it.
 rust_dylib_library(
-    name = "dust_js",
-    crate_name = "dust_js",
+    name = "dust_v8",
+    crate_name = "dust_v8",
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
     compile_data = ["Cargo.toml"],
@@ -28,5 +28,5 @@ rust_test(
     srcs = ["tests/dylib.rs"],
     edition = "2024",
     link_std_dylib = True,
-    deps = [":dust_js"],
+    deps = [":dust_v8"],
 )

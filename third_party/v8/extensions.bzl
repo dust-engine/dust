@@ -2,7 +2,7 @@
 
 For each platform, it downloads the release's static library and the Rust bindings
 generated with it, which third_party/v8/BUILD.bazel links in place of the crate's build
-script. Keep the version the one crates/js/Cargo.toml pins. The release's assets list
+script. Keep the version the one crates/v8/Cargo.toml pins. The release's assets list
 their digests:
 
     gh api repos/denoland/rusty_v8/releases/tags/v<version> --jq '.assets[] | "\\(.name) \\(.digest)"'

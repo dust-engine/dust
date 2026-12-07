@@ -2713,13 +2713,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dust_js"
-version = "0.1.0"
-dependencies = [
- "v8",
-]
-
-[[package]]
 name = "dust_pbr"
 version = "0.1.0"
 dependencies = [
@@ -2780,6 +2773,13 @@ dependencies = [
  "raw-window-handle",
  "tracing",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "dust_v8"
+version = "0.1.0"
+dependencies = [
+ "v8",
 ]
 
 [[package]]
