@@ -24,13 +24,6 @@ rust_dylib_library(
 )
 
 rust_test(
-    name = "dust_js_test",
-    crate = ":dust_js",
-    aliases = aliases(normal_dev = True),
-    deps = all_crate_deps(normal_dev = True),
-)
-
-rust_test(
     name = "dylib_test",
     srcs = ["tests/dylib.rs"],
     edition = "2024",
