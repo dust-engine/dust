@@ -1,0 +1,31 @@
+load("@crates//:defs.bzl", "all_crate_deps", "aliases")
+load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cargo_toml_env_vars(
+    name = "cargo_toml_env_vars",
+    src = "Cargo.toml",
+)
+
+rust_library(
+    name = "dust_js",
+    crate_name = "dust_js",
+    crate_root = "src/lib.rs",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    aliases = aliases(),
+    deps = all_crate_deps(normal = True) + ["//crates/v8:dust_v8"],
+    rustc_env_files = [":cargo_toml_env_vars"],
+)
+
+rust_test(
+    name = "dust_js_test",
+    crate = ":dust_js",
+    aliases = aliases(normal_dev = True),
+    # dust_v8 is a Rust dylib, which links the standard library dynamically.
+    link_std_dylib = True,
+    deps = all_crate_deps(normal_dev = True),
+)

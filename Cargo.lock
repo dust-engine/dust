@@ -2713,6 +2713,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dust_js"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "dust_v8",
+]
+
+[[package]]
 name = "dust_pbr"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,8 @@
+[package]
+name = "dust_js"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy.workspace = true
+dust_v8.workspace = true
