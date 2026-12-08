@@ -15,8 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     VoxGeometry, VoxGpuMaterial, VoxInstanceTemplate, VoxMaterial, VoxMaterialEditor, VoxModel,
-    VoxModelCollider,
-    VoxPalette,
+    VoxModelCollider, VoxPalette,
 };
 
 pub enum GraphScene {

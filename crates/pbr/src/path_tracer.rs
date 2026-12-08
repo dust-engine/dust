@@ -373,14 +373,7 @@ pub(crate) fn path_trace_pass(
                     hdr.render_extent.x.div_ceil(block),
                     hdr.render_extent.y.div_ceil(block),
                 );
-                trace(
-                    encoder,
-                    &mut uploader,
-                    update,
-                    descriptors,
-                    &push,
-                    extent,
-                );
+                trace(encoder, &mut uploader, update, descriptors, &push, extent);
             });
 
             encoder.use_buffer_resource(
