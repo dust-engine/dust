@@ -228,11 +228,11 @@ fn checks_receivers() {
     let rt = &mut runtime;
     let illegal = "TypeError: Illegal invocation";
     for expression in [
-        "Object.getOwnPropertyDescriptor(p, 'x').get.call({})",
-        "Object.getOwnPropertyDescriptor(p, 'name').get.call({})",
+        "Object.getOwnPropertyDescriptor(Object.getPrototypeOf(p), 'x').get.call({})",
+        "Object.getOwnPropertyDescriptor(Object.getPrototypeOf(p), 'name').get.call({})",
         "p.scale.call({}, 2)",
         "p.plus.call(1, p)",
-        "Object.getOwnPropertyDescriptor(p, 'x').get.call(p.plus(p).constructor)",
+        "Object.getOwnPropertyDescriptor(Object.getPrototypeOf(p), 'x').get.call(p.plus(p).constructor)",
     ] {
         assert_eq!(
             cold_and_hot(rt, &context, expression),
@@ -250,31 +250,33 @@ fn checks_receivers() {
     );
 }
 
-/// Accessors are each object's own properties, which `Object.keys` and
-/// `JSON.stringify` list, and which scripts can't delete; methods are the
-/// prototype's.
+/// Accessors and methods are the prototype's properties, as the web's
+/// classes' are, so an object has no own properties to list; its accessors
+/// are enumerable, and methods aren't.
 #[test]
 fn lists_accessors() {
     let (mut runtime, context) = runtime();
     let rt = &mut runtime;
     assert_eq!(
         eval(rt, &context, "JSON.stringify(Object.keys(p))").unwrap(),
-        r#"["x","y","name"]"#
+        "[]"
     );
+    assert_eq!(eval(rt, &context, "JSON.stringify(p)").unwrap(), "{}");
     assert_eq!(
-        eval(rt, &context, "JSON.stringify(p)").unwrap(),
-        r#"{"x":3,"y":4,"name":"p"}"#
-    );
-    assert_eq!(
-        eval(rt, &context, "JSON.stringify(Object.values(p))").unwrap(),
-        r#"[3,4,"p"]"#
+        eval(
+            rt,
+            &context,
+            "const keys = []; for (const key in p) keys.push(key); keys.join()"
+        )
+        .unwrap(),
+        "x,y,name"
     );
     assert_eq!(eval(rt, &context, "delete p.x; p.x").unwrap(), "3");
     assert_eq!(
         eval(
             rt,
             &context,
-            "'dot' in p && !Object.keys(p).includes('dot')"
+            "'x' in p && 'dot' in p && !Object.hasOwn(p, 'x')"
         )
         .unwrap(),
         "true"
@@ -327,7 +329,7 @@ fn makes_classes_at_runtime() {
                 members.getter(name, move |record: &Record| record.0[index]);
             }
             members.method("guarded", move |_: &Record| guard.0.get() as f64);
-            members.indexed();
+            members.enable_indexed_property_interceptor();
         });
         let vector = cx.instance(&class, Record(vec![1.0, 2.0, 3.0]));
         cx.set_global("v", vector).unwrap();
@@ -343,7 +345,7 @@ fn makes_classes_at_runtime() {
     assert_eq!(eval(rt, &context, "v").unwrap(), "#<Vec3>");
     assert_eq!(
         eval(rt, &context, "JSON.stringify(Object.keys(v))").unwrap(),
-        r#"["0","1","2","x","y","z"]"#
+        r#"["0","1","2"]"#
     );
     let recognized = runtime.enter(&context, |cx| {
         let other = cx.instance(&class, Record(vec![4.0]));
@@ -363,7 +365,7 @@ struct Mixed;
 impl HostObject for Mixed {
     fn members(members: &mut Members<Self>) {
         members.getter("declared", |_: &Mixed| 1.0);
-        members.named();
+        members.enable_named_property_interceptor();
     }
 
     fn get<'s>(

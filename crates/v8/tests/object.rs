@@ -220,3 +220,22 @@ fn reads_host_objects() {
     assert_eq!(eval("get(host, 'answer')"), "42");
     assert_eq!(eval("describe(host)"), "{answer: 42}");
 }
+
+/// `Scope::array` makes an array of the values it's given.
+#[test]
+fn makes_arrays() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    runtime.enter(&context, |cx| {
+        let Ok(two) = cx.string("two") else {
+            panic!("a short string");
+        };
+        let values = [cx.number(1.0), two];
+        let array = cx.array(&values);
+        cx.set_global("array", array).unwrap();
+    });
+    assert_eq!(
+        runtime.enter(&context, |cx| cx.eval("JSON.stringify(array)")),
+        Ok(r#"[1,"two"]"#.to_owned())
+    );
+}

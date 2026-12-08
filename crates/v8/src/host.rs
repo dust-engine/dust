@@ -28,13 +28,13 @@
 //! A function made from a closure works as a member does, with one callback,
 //! generic over the closure's type.
 //!
-//! A host object's Rust value lives in a [`Wrappable`]: a garbage-collected
+//! A host object's Rust value lives in a [`JSWrappedObject`]: a garbage-collected
 //! object in V8's C++ heap (cppgc), which the JavaScript object, its wrapper,
 //! wraps (`v8::Object::wrap`). The garbage collector keeps the wrappable alive
 //! while the wrapper is alive, and destroys it, and so drops the value, when
 //! it sweeps them. A function's or a member's closure lives in a wrappable
 //! the same way, wrapped by an object made to be the function's data; except
-//! a closure that needs no storage ([`Wrappable::needs_no_storage`]), which
+//! a closure that needs no storage ([`JSWrappedObject::needs_no_storage`]), which
 //! isn't stored at all.
 
 use std::any::{Any, TypeId};
@@ -92,8 +92,8 @@ pub trait HostObject: 'static {
     where
         Self: Sized,
     {
-        members.named();
-        members.indexed();
+        members.enable_named_property_interceptor();
+        members.enable_indexed_property_interceptor();
     }
 
     /// The value of the property `key`, or `None` to decline it, so that V8
@@ -139,23 +139,23 @@ pub enum Key<'a> {
     Index(u32),
 }
 
-/// The members of a class of host objects of the type `T`: accessors, which
-/// are each object's own properties, so `Object.keys` lists them; and
-/// methods, which are properties of the class's prototype. V8 calls them only
-/// with an object of the class as the receiver, and throws a `TypeError` for
-/// any other.
+/// The members of a class of host objects of the type `T`, as declared in
+/// [`HostType::members`].
 ///
 /// A member declared with [`getter`](Self::getter),
-/// [`setter`](Self::setter) or [`method`](Self::method) takes the object and
-/// [`Primitive`]s, and returns what [`Returns`] allows: V8 calls it directly
-/// from optimized code, as a fast API call, which is many times faster than
-/// a call through its slow callback. One declared with
-/// [`js_getter`](Self::js_getter), [`js_setter`](Self::js_setter) or
-/// [`js_method`](Self::js_method) takes the object, a [`Scope`] and
-/// JavaScript [`Value`]s, and can create and return any value, and throw any;
+/// [`setter`](Self::setter) or [`method`](Self::method) may take
+/// [`Primitive`] arguments, and returns an instance of [`Returns`].
+/// This allows V8 to call it directly from optimized code as a fast API
+/// call, which is many times faster than
+/// a call through its slow callback.
+/// 
+/// A member declared with [`js_getter`](Self::js_getter),
+/// [`js_setter`](Self::js_setter) or
+/// [`js_method`](Self::js_method) takes the object, a [`Scope`] and a list of
+/// JavaScript [`Value`]s, and may create and return any value and throw;
 /// V8 calls it only through its slow callback.
 ///
-/// A member's closure can capture values, which the class keeps alive for as
+/// A member's closure may capture values, which the class keeps alive for as
 /// long as its runtime. A member that panics throws an `Error`.
 pub struct Members<T> {
     list: MemberList,
@@ -211,7 +211,7 @@ impl<T: 'static> Members<T> {
         where
             F: for<'s> Fn(&T, &mut Scope<'s, '_>) -> Result<Value<'s>, Exception<'s>> + 'static,
         {
-            let data = !Wrappable::needs_no_storage::<F>();
+            let data = !JSWrappedObject::needs_no_storage::<F>();
             // SAFETY: V8 calls it only as the getter of an object of `T`'s
             // class, whose data wraps `F` if it needs storage.
             unsafe {
@@ -236,7 +236,7 @@ impl<T: 'static> Members<T> {
         where
             F: for<'s> Fn(&T, &mut Scope<'s, '_>, Value<'s>) -> Result<(), Exception<'s>> + 'static,
         {
-            let data = !Wrappable::needs_no_storage::<F>();
+            let data = !JSWrappedObject::needs_no_storage::<F>();
             // SAFETY: V8 calls it only as the setter of an object of `T`'s
             // class, whose data wraps `F` if it needs storage.
             unsafe {
@@ -270,7 +270,7 @@ impl<T: 'static> Members<T> {
             F: for<'s> Fn(&T, &mut Scope<'s, '_>, &[Value<'s>]) -> Result<Value<'s>, Exception<'s>>
                 + 'static,
         {
-            let data = !Wrappable::needs_no_storage::<F>();
+            let data = !JSWrappedObject::needs_no_storage::<F>();
             // SAFETY: V8 calls it only as a method of an object of `T`'s
             // class, whose data wraps `F` if it needs storage.
             unsafe {
@@ -291,15 +291,15 @@ impl<T: HostObject> Members<T> {
     /// [`HostObject`] methods for the properties whose keys aren't array
     /// indices. V8 then calls it first for every such property, members
     /// included, and calls no member through its fast callback.
-    pub fn named(&mut self) {
-        self.list.named = true;
+    pub fn enable_named_property_interceptor(&mut self) {
+        self.list.named_property_interceptor_enabled = true;
     }
 
     /// Adds an indexed property interceptor, which calls the type's
     /// [`HostObject`] methods for the properties whose keys are array
     /// indices, such as a list's elements. It doesn't slow down the members.
-    pub fn indexed(&mut self) {
-        self.list.indexed = true;
+    pub fn enable_indexed_property_interceptor(&mut self) {
+        self.list.indexed_property_interceptor_enabled = true;
     }
 }
 
@@ -419,7 +419,7 @@ mod sealed {
         /// The number of arguments it takes.
         pub(super) length: i32,
         /// The closure, unless it needs no storage: its function's data.
-        pub(super) closure: Option<Wrappable>,
+        pub(super) closure: Option<JSWrappedObject>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -578,7 +578,7 @@ macro_rules! method {
                     R: Returns,
                     $($type: Primitive,)*
                 {
-                    let data = !Wrappable::needs_no_storage::<F>();
+                    let data = !JSWrappedObject::needs_no_storage::<F>();
                     let kinds = Callbacks::<T, F, R, $($type),*>::KINDS;
                     unsafe {
                         slow_typed(info, data, kinds, &mut |this, data, converted| {
@@ -608,10 +608,10 @@ macro_rules! method {
                     R: Returns,
                     $($type: Primitive,)*
                 {
-                    let needs_data = !Wrappable::needs_no_storage::<F>();
+                    let needs_data = !JSWrappedObject::needs_no_storage::<F>();
                     let (this, data) = unsafe { fast_values(receiver, options, needs_data) };
                     let (this, f) = unsafe {
-                        (this.cast::<T>().as_ref(), Wrappable::closure::<F>(|| data))
+                        (this.cast::<T>().as_ref(), JSWrappedObject::closure::<F>(|| data))
                     };
                     unsafe { return_fast(options, || f(this, $($arg),*)) }
                 }
@@ -705,26 +705,26 @@ unsafe fn fast_values(
     // SAFETY: the caller's.
     let isolate = unsafe { options.isolate_unchecked_mut() };
     // SAFETY: the caller's.
-    let receiver = unsafe { Wrappable::unwrapping(isolate, receiver) };
+    let receiver = unsafe { JSWrappedObject::unwrapping(isolate, receiver) };
     let receiver = receiver
         .expect("a member's receiver wraps a wrappable")
         .value;
     let data = data.map_or(NonNull::dangling(), |data| {
         // SAFETY: the caller's.
-        let data = unsafe { Wrappable::unwrapping(isolate, data) };
+        let data = unsafe { JSWrappedObject::unwrapping(isolate, data) };
         data.expect("a member's data wraps a wrappable").value
     });
     (receiver, data)
 }
 
-/// A class's members, as `Members` declares them for [`HostType::class`] to build.
+/// A class's members, as declared in [`HostType::members`]
 #[derive(Default)]
 struct MemberList {
     members: Vec<Member>,
     /// Whether the class has a named property interceptor.
-    named: bool,
+    named_property_interceptor_enabled: bool,
     /// Whether the class has an indexed property interceptor.
-    indexed: bool,
+    indexed_property_interceptor_enabled: bool,
 }
 
 impl Member {
@@ -736,7 +736,7 @@ impl Member {
         length: i32,
         closure: F,
     ) -> Member {
-        let closure = Wrappable::store(closure);
+        let closure = JSWrappedObject::store(closure);
         Member {
             name: name.to_owned(),
             kind,
@@ -782,7 +782,7 @@ impl<'s> Scope<'s, '_> {
     pub fn object<T: HostObject>(&mut self, object: T) -> Value<'s> {
         let class = HostType::of::<T>().template(&mut self.0);
         // SAFETY: the wrappable holds a `T`, the type of the class's members.
-        unsafe { self.instantiate(class, Wrappable::new(object)) }
+        unsafe { self.instantiate(class, JSWrappedObject::new(object)) }
     }
 
     /// A class of host objects of the type `T`, named `name`, whose members
@@ -822,7 +822,7 @@ impl<'s> Scope<'s, '_> {
     pub fn instance<T: HostObject>(&mut self, class: &Class<T>, object: T) -> Value<'s> {
         let class = self.local_class(&class.template);
         // SAFETY: the wrappable holds a `T`, the type of the class's members.
-        unsafe { self.instantiate(class, Wrappable::new(object)) }
+        unsafe { self.instantiate(class, JSWrappedObject::new(object)) }
     }
 
     /// A local handle to `class`'s template, made in this crate, as
@@ -842,7 +842,7 @@ impl<'s> Scope<'s, '_> {
     unsafe fn instantiate(
         &mut self,
         class: v8::Local<v8::FunctionTemplate>,
-        wrappable: Wrappable,
+        wrappable: JSWrappedObject,
     ) -> Value<'s> {
         let scope = &mut self.0;
         let template = class.instance_template(scope);
@@ -880,13 +880,13 @@ impl<'s> Scope<'s, '_> {
             F: for<'a> Fn(&mut Scope<'a, '_>, &[Value<'a>]) -> Result<Value<'a>, Exception<'a>>
                 + 'static,
         {
-            let data = !Wrappable::needs_no_storage::<F>();
+            let data = !JSWrappedObject::needs_no_storage::<F>();
             // SAFETY: the caller's.
             unsafe {
                 slow_function(info, data, &mut |cx, data, args| {
                     // SAFETY: the function's data wraps an `F`, if it needs
                     // storage, which it keeps alive while it runs.
-                    let f = Wrappable::closure::<F>(|| data);
+                    let f = JSWrappedObject::closure::<F>(|| data);
                     f(cx, args).into()
                 })
             }
@@ -925,7 +925,7 @@ impl<'s> Scope<'s, '_> {
 
         // SAFETY: the wrappable, if any, holds an `F`, which `call::<F>`
         // reads it as.
-        unsafe { self.function_erased(call::<F>, Wrappable::store(f)) }
+        unsafe { self.function_erased(call::<F>, JSWrappedObject::store(f)) }
     }
 
     /// A JavaScript function whose callback is `call`, and whose closure is
@@ -939,7 +939,7 @@ impl<'s> Scope<'s, '_> {
     unsafe fn function_erased(
         &mut self,
         call: v8::FunctionCallback,
-        wrappable: Option<Wrappable>,
+        wrappable: Option<JSWrappedObject>,
     ) -> Value<'s> {
         let scope = &mut self.0;
         let mut builder =
@@ -1027,7 +1027,7 @@ unsafe fn slow_typed(
 #[inline]
 unsafe fn member<'a, T, F>(this: NonNull<()>, data: NonNull<()>) -> (&'a T, &'a F) {
     // SAFETY: the caller's.
-    unsafe { (this.cast::<T>().as_ref(), Wrappable::closure::<F>(|| data)) }
+    unsafe { (this.cast::<T>().as_ref(), JSWrappedObject::closure::<F>(|| data)) }
 }
 
 /// The Rust value in the wrappable `object` wraps.
@@ -1038,7 +1038,7 @@ unsafe fn member<'a, T, F>(this: NonNull<()>, data: NonNull<()>) -> (&'a T, &'a 
 /// the call `cx` is for runs.
 unsafe fn wrapped(cx: &mut Scope, object: v8::Local<v8::Object>) -> NonNull<()> {
     // SAFETY: the caller's.
-    let wrappable = unsafe { Wrappable::unwrapping(&mut cx.0, object) };
+    let wrappable = unsafe { JSWrappedObject::unwrapping(&mut cx.0, object) };
     wrappable
         .expect("a receiver or data wraps a wrappable")
         .value
@@ -1111,7 +1111,7 @@ impl<'s> Value<'s> {
             }
             // SAFETY: `object` is an API wrapper, and the wrappable is only read
             // here, while `object` is in the scope.
-            let wrappable = unsafe { Wrappable::unwrapping(&mut cx.0, object) }?;
+            let wrappable = unsafe { JSWrappedObject::unwrapping(&mut cx.0, object) }?;
             (wrappable.type_id == type_id).then_some(wrappable.value)
         }
 
@@ -1136,7 +1136,7 @@ impl<'s> Value<'s> {
 /// allocates, which can be during a call to this crate, with other Rust code
 /// on the stack; but always on the runtime's thread, as cppgc runs
 /// destructors on the heap's own thread.
-struct Wrappable {
+struct JSWrappedObject {
     value: NonNull<()>,
     /// The value's type.
     type_id: TypeId,
@@ -1144,18 +1144,18 @@ struct Wrappable {
     drop: unsafe fn(*mut ()),
 }
 
-impl Wrappable {
-    fn new<T: 'static>(value: T) -> Wrappable {
+impl JSWrappedObject {
+    fn new<T: 'static>(value: T) -> JSWrappedObject {
         /// # Safety
         ///
-        /// `value` must be the box of a `T` a `Wrappable` made, which nothing
+        /// `value` must be the box of a `T` a `JSWrappedObject` made, which nothing
         /// uses again.
         unsafe fn drop_box<T>(value: *mut ()) {
             // SAFETY: the caller's.
             mem::drop(unsafe { Box::from_raw(value.cast::<T>()) });
         }
 
-        Wrappable {
+        JSWrappedObject {
             value: NonNull::from(Box::leak(Box::new(value))).cast(),
             type_id: TypeId::of::<T>(),
             drop: drop_box::<T>,
@@ -1164,12 +1164,12 @@ impl Wrappable {
 
     /// A function's or a member's `closure` in a wrappable, unless it needs
     /// no storage ([`needs_no_storage`](Self::needs_no_storage)).
-    fn store<F: 'static>(closure: F) -> Option<Wrappable> {
+    fn store<F: 'static>(closure: F) -> Option<JSWrappedObject> {
         if Self::needs_no_storage::<F>() {
             mem::forget(closure);
             None
         } else {
-            Some(Wrappable::new(closure))
+            Some(JSWrappedObject::new(closure))
         }
     }
 
@@ -1235,8 +1235,8 @@ impl Wrappable {
         // SAFETY: the wrappable's pointer stays on the stack, which the
         // collector scans, until `wrapper` wraps it.
         let wrappable = unsafe { v8::cppgc::make_garbage_collected(heap, self) };
-        // SAFETY: only `Wrappable`s are wrapped with this tag.
-        unsafe { v8::Object::wrap::<WRAPPABLE_TAG, Wrappable>(scope, wrapper, &wrappable) };
+        // SAFETY: only `JSWrappedObject`s are wrapped with this tag.
+        unsafe { v8::Object::wrap::<WRAPPABLE_TAG, JSWrappedObject>(scope, wrapper, &wrappable) };
     }
 
     /// The wrappable `object` wraps, if it's a host object, or a function's or
@@ -1252,14 +1252,14 @@ impl Wrappable {
         isolate: &mut v8::Isolate,
         object: v8::Local<v8::Object>,
     ) -> Option<&'a Self> {
-        // SAFETY: only `Wrappable`s are wrapped with this tag.
-        let wrappable = unsafe { v8::Object::unwrap::<WRAPPABLE_TAG, Wrappable>(isolate, object) }?;
+        // SAFETY: only `JSWrappedObject`s are wrapped with this tag.
+        let wrappable = unsafe { v8::Object::unwrap::<WRAPPABLE_TAG, JSWrappedObject>(isolate, object) }?;
         // SAFETY: the caller's.
-        Some(unsafe { &*(wrappable.as_ref() as *const Wrappable) })
+        Some(unsafe { &*(wrappable.as_ref() as *const JSWrappedObject) })
     }
 }
 
-impl Drop for Wrappable {
+impl Drop for JSWrappedObject {
     fn drop(&mut self) {
         // The value's `Drop` runs during garbage collection, which calls this
         // from C++, where a panic can't unwind.
@@ -1272,11 +1272,11 @@ impl Drop for Wrappable {
 }
 
 // SAFETY: a wrappable holds no pointers the collector traces.
-unsafe impl v8::cppgc::GarbageCollected for Wrappable {
+unsafe impl v8::cppgc::GarbageCollected for JSWrappedObject {
     fn trace(&self, _: &mut v8::cppgc::Visitor) {}
 
     fn get_name(&self) -> &'static CStr {
-        c"dust_v8::Wrappable"
+        c"dust_v8::JSWrappedObject"
     }
 }
 
@@ -1395,8 +1395,8 @@ impl HostType {
     }
 
     /// A class named `name` of host objects of the type, with `members`:
-    /// its accessors on its instance template, with one function each for getting
-    /// and setting, its methods on its prototype template, and the type's
+    /// its accessors, with one function each for getting and setting, and its
+    /// methods on its prototype template, and the type's
     /// interceptors if `members` adds them.
     fn class<'s>(
         &self,
@@ -1449,14 +1449,14 @@ impl HostType {
         }
         for (name, [getter, setter]) in accessors {
             let key = v8::String::new(scope, &name).unwrap();
-            instance.set_accessor_property(
+            prototype.set_accessor_property(
                 key.into(),
                 getter,
                 setter,
-                v8::PropertyAttribute::DONT_DELETE,
+                v8::PropertyAttribute::NONE,
             );
         }
-        if members.named {
+        if members.named_property_interceptor_enabled {
             instance.set_named_property_handler(
                 v8::NamedPropertyHandlerConfiguration::new()
                     .getter_raw(self.named_get)
@@ -1465,7 +1465,7 @@ impl HostType {
                     .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS),
             );
         }
-        if members.indexed {
+        if members.indexed_property_interceptor_enabled {
             instance.set_indexed_property_handler(
                 v8::IndexedPropertyHandlerConfiguration::new()
                     .getter_raw(self.indexed_get)
@@ -1477,9 +1477,13 @@ impl HostType {
     }
 }
 
-/// The constructor of the classes here, which scripts can access as a host
-/// object's `constructor`: it throws, so that only Rust makes their objects,
-/// as `new` would make one without a wrappable.
+/// Stops scripts from constructing this host object directly.
+/// In JavaScript, you can do this:
+/// ```js
+/// const anotherInstance = new literallyAnyObject.constructor();
+/// ```
+/// This will use the constructor of that object to create a new, empty instance.
+/// Clearly we wouldn't want this for host objects that are meant to be created only by Rust.
 fn illegal_constructor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     _: v8::FunctionCallbackArguments<'s>,
@@ -1489,13 +1493,10 @@ fn illegal_constructor<'s>(
     scope.throw_exception(error.0);
 }
 
-/// What this crate needs of a type of host object: its interceptors, and
-/// the members it declares.
+/// Metadata about a host object's type
 struct HostType {
     type_id: TypeId,
-    /// The type's name, as `std::any::type_name` gives it.
     name: fn() -> &'static str,
-    /// The members of its class, as it declares them.
     members: fn() -> MemberList,
     named_get: v8::NamedPropertyGetterCallback,
     named_set: v8::NamedPropertySetterCallback,
@@ -1725,7 +1726,7 @@ impl HostType {
             let holder = unsafe { v8__PropertyCallbackInfo__Holder(info) };
             // SAFETY: the holder, an API wrapper of a host object template, stays
             // alive while the interceptor runs, which `holder` is called from.
-            let wrappable = unsafe { Wrappable::unwrapping(&mut cx.0, holder) };
+            let wrappable = unsafe { JSWrappedObject::unwrapping(&mut cx.0, holder) };
             wrappable.expect("a host object wraps a wrappable").value
         }
 
