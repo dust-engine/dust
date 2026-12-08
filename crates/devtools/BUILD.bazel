@@ -19,6 +19,7 @@ rust_library(
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + [
         "//crates/character:dust_character",
+        "//crates/js:dust_js",
         "//crates/pbr:dust_pbr",
         "//crates/profiler:dust_profiler",
         "//crates/ui:dust_ui",

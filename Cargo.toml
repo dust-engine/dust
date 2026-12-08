@@ -41,6 +41,7 @@ dust_physics.workspace = true
 dust_character.workspace = true
 dust_ui.workspace = true
 dust_input.workspace = true
+dust_js.workspace = true
 avian3d.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true

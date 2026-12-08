@@ -1881,18 +1881,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clap_complete"
-version = "4.6.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
-dependencies = [
- "clap",
- "clap_lex",
- "is_executable",
- "shlex 2.0.1",
-]
-
-[[package]]
 name = "clap_derive"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2631,6 +2619,7 @@ dependencies = [
  "dust_character",
  "dust_devtools",
  "dust_input",
+ "dust_js",
  "dust_pbr",
  "dust_physics",
  "dust_ui",
@@ -2673,9 +2662,8 @@ dependencies = [
  "async-io",
  "bevy",
  "bevy_pumicite",
- "clap",
- "clap_complete",
  "dust_character",
+ "dust_js",
  "dust_pbr",
  "dust_profiler",
  "dust_ui",
@@ -2685,16 +2673,10 @@ dependencies = [
  "gpui-component",
  "gpui-pre",
  "indexmap",
- "ktx2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-image-io",
- "shlex 2.0.1",
  "tracing",
  "tracing-log",
  "tracing-subscriber",
  "uds_windows",
- "windows 0.62.2",
 ]
 
 [[package]]
@@ -2828,7 +2810,6 @@ name = "dustctl"
 version = "0.1.0"
 dependencies = [
  "clap",
- "shlex 2.0.1",
  "uds_windows",
 ]
 
@@ -4876,15 +4857,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "is_executable"
-version = "1.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
-dependencies = [
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6243,16 +6215,6 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
-]
-
-[[package]]
-name = "objc2-image-io"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32b0446e98cf4a784cc7a0177715ff317eeaa8463841c616cfc78aa4f953c4ea"
-dependencies = [
- "objc2-core-foundation",
- "objc2-core-graphics",
 ]
 
 [[package]]

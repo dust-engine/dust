@@ -1,7 +1,7 @@
-//! `dustctl` runs commands in the DevTools console of a running Dust game,
-//! through the socket its console listens on when the game is started with
-//! `DUST_CONSOLE_SOCKET` set. The console's `remote.rs` describes the
-//! protocol.
+//! `dustctl` runs lines of JavaScript in the DevTools console of a running
+//! Dust game, through the socket its console listens on when the game is
+//! started with `DUST_CONSOLE_SOCKET` set. The console's `remote.rs` describes
+//! the protocol.
 
 use std::io::{self, BufRead, BufReader, IsTerminal as _, Write as _};
 #[cfg(unix)]
@@ -21,16 +21,16 @@ use uds_windows::UnixStream;
 /// only when started with it set.
 const SOCKET_ENV: &str = "DUST_CONSOLE_SOCKET";
 
-/// Runs commands in the DevTools console of a running Dust game.
+/// Runs JavaScript in the DevTools console of a running Dust game.
 ///
 /// Start the game with DUST_CONSOLE_SOCKET set to a path for its console to
 /// listen on, and give dustctl the same path, in that variable or with
-/// --socket. `dustctl help` lists the console's commands.
+/// --socket.
 ///
-/// What a command prints goes to standard output; why it failed, to standard
-/// error, and dustctl then exits with 1. The messages the game logs while
+/// A line's value goes to standard output; what it threw, to standard error,
+/// and dustctl then exits with 1. The messages the game logs while
 /// dustctl is connected go to standard error as they arrive; the game's own
-/// standard error has the ones before. At a terminal, without a command,
+/// standard error has the ones before. At a terminal, without a line,
 /// dustctl reads lines at a prompt, and shows the messages among the answers.
 #[derive(Parser)]
 #[command(name = "dustctl")]
@@ -41,8 +41,8 @@ struct Args {
     /// How long to wait for each answer, in seconds
     #[arg(long, default_value_t = 30, value_name = "SECONDS")]
     timeout: u64,
-    /// The console line, as typed at its prompt: a command and its arguments,
-    /// such as `screenshot shot.png`, or all of it as a single argument.
+    /// The console line, as typed at its prompt: JavaScript, such as
+    /// `world.entityCount`. Several arguments are joined with spaces, unquoted.
     /// Without one, each line of standard input runs in turn.
     #[arg(
         trailing_var_arg = true,
@@ -94,8 +94,8 @@ fn run(args: &Args, path: &Path) -> Result<bool, String> {
 
     // Reads what the game sends: the answers, for `Console::run`, and the log
     // messages, which it prints: at the prompt, among the answers, and
-    // otherwise to standard error, which keeps standard output for what the
-    // commands print.
+    // otherwise to standard error, which keeps standard output for the
+    // lines' values.
     let (answer_sender, answers) = mpsc::channel();
     let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
     let reading_prompt = prompting.clone();
@@ -127,17 +127,8 @@ fn run(args: &Args, path: &Path) -> Result<bool, String> {
         answers,
         timeout: args.timeout,
     };
-    match &args.command[..] {
-        [] => {}
-        // A single word with whitespace is the whole line already.
-        [line] if line.contains(char::is_whitespace) => return console.run(line),
-        // Quoted as needed, so that the console splits the line back into
-        // the same words.
-        words => {
-            let line = shlex::try_join(words.iter().map(String::as_str))
-                .map_err(|_| "a console line can't hold a NUL character".to_owned())?;
-            return console.run(&line);
-        }
+    if !args.command.is_empty() {
+        return console.run(&args.command.join(" "));
     }
 
     let stdin = io::stdin();

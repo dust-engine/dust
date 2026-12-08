@@ -1,33 +1,28 @@
 //! The "Console" DevTools tab, modeled on Safari's: the messages logged through
 //! `tracing` and `log`, a scope bar filtering them by severity, and a prompt
-//! that runs commands; and the console's socket, which runs commands sent to
-//! it.
+//! that runs JavaScript; and the console's socket, which runs the lines sent
+//! to it.
 //!
 //! The [`ConsoleLayer`] broadcasts each message from whichever thread logged
 //! it, to whoever listens then: the [`Console`], from when DevTools is made,
 //! and the connections to the console's socket. The console keeps the last
 //! [`MAX_ROWS`] rows; the game's own log on stderr has them all.
 //!
-//! The rest is in five parts:
+//! The rest is in four parts:
 //! - [`Console`]: the console's rows and the prompt's history, kept for as
 //!   long as the app runs, whether or not the console's tab is shown.
-//! - [`command`]: running a command line, the same for the prompt and the
-//!   socket. It runs on the UI thread, and awaits the Bevy thread for what it
-//!   needs of the world.
-//! - [`complete`]: completing the word before the prompt's cursor on Tab, from
-//!   the commands as clap describes them.
+//! - [`command`]: running a line, the same for the prompt and the socket: the
+//!   UI thread awaits the Bevy thread, which runs it as JavaScript in dust_js's
+//!   console context.
 //! - [`ui`]: the view of the console, which exists only while its tab is
-//!   shown: the list of rows, the filter and scope bar, the prompt, and the
-//!   list of completions above it.
+//!   shown: the list of rows, the filter and scope bar, and the prompt.
 //! - [`remote`]: the socket and its connections, from when the app starts if
 //!   `DUST_CONSOLE_SOCKET` is set, whether or not the view is shown.
 
 mod command;
-mod complete;
 mod format;
 mod layer;
 mod remote;
-mod screenshot;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -43,7 +38,6 @@ use futures_util::StreamExt as _;
 use gpui::{Context, Task};
 use tracing::Level;
 
-use command::Outcome;
 pub use layer::ConsoleLayer;
 pub use remote::serve_console_socket;
 pub(crate) use ui::{ClearConsole, ConsoleView};
@@ -126,9 +120,9 @@ enum MessageKind {
     Log(Level),
     /// A line submitted at the prompt.
     Command,
-    /// What a command printed.
+    /// A line's value.
     Output,
-    /// Why a command failed, such as clap's report of a misspelled argument.
+    /// What a line threw, or why it couldn't run.
     CommandError,
 }
 
@@ -349,8 +343,8 @@ impl Console {
     }
 
     /// Runs `line`, submitted at the prompt: adds it to the history, and shows
-    /// it and what it printed, or why it failed. What it printed shows even if
-    /// the view is gone by the time the command finishes.
+    /// it and its value, or what it threw. The answer shows even if the view is
+    /// gone by the time the line finishes.
     fn run(&mut self, line: String, cx: &mut Context<Self>) {
         self.transcript.remember(&line);
         let submitted =
@@ -361,9 +355,7 @@ impl Console {
             console
                 .update(cx, |console, cx| {
                     let (kind, text) = match result {
-                        Ok(Outcome::Nothing) => return,
-                        Ok(Outcome::Clear) => return console.clear(cx),
-                        Ok(Outcome::Output(output)) => (MessageKind::Output, output),
+                        Ok(output) => (MessageKind::Output, output),
                         Err(error) => (MessageKind::CommandError, error),
                     };
                     let message = ConsoleMessage::evaluation(kind, text, console.startup);

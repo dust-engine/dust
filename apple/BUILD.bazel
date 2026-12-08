@@ -1,4 +1,5 @@
 load("@build_bazel_rules_apple//apple:macos.bzl", "macos_application")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -14,49 +15,7 @@ macos_application(
     infoplists = ["Info.plist"],
     minimum_os_version = "26.0",
     minimum_deployment_os_version = "26.0",
-    linkopts = [
-        # A Rust staticlib cannot carry the #[link] directives recorded in its
-        # rlibs, so the frameworks rustc links into //:dust are repeated here.
-        "-framework",
-        "AppKit",
-        "-framework",
-        "ApplicationServices",
-        "-framework",
-        "Carbon",
-        "-framework",
-        "CloudKit",
-        "-framework",
-        "ColorSync",
-        "-framework",
-        "CoreData",
-        "-framework",
-        "CoreFoundation",
-        "-framework",
-        "CoreGraphics",
-        "-framework",
-        "CoreImage",
-        "-framework",
-        "CoreServices",
-        "-framework",
-        "CoreText",
-        "-framework",
-        "CoreVideo",
-        "-framework",
-        "Foundation",
-        "-framework",
-        "GameController",
-        "-framework",
-        "Metal",
-        "-framework",
-        "MetalFX",
-        "-framework",
-        "QuartzCore",
-        "-framework",
-        "Security",
-        "-framework",
-        "UserNotifications",
-    ],
-    deps = ["//:dust_entry"],
+    deps = [":main"],
 )
 
 # The manifest by which the Vulkan loader finds the Vulkan SDK's KosmicKrisp in the bundle,
@@ -87,4 +46,14 @@ genrule(
     ],
     cmd = "cp $(SRCS) $(RULEDIR)",
     target_compatible_with = ["@platforms//os:macos"],
+)
+
+# The executable, a C `main` that runs the game from the Rust dylib //:dust_entry, which it
+# links dynamically. `macos_application` puts the dylibs its deps link (the game's, dust_v8's
+# and Rust's standard library's) in `Contents/Frameworks`, and sets the executable's rpath
+# to it.
+cc_library(
+    name = "main",
+    srcs = ["main.c"],
+    deps = ["//:dust_entry"],
 )

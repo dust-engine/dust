@@ -1,5 +1,5 @@
 load("@crates//:defs.bzl", "all_crate_deps", "aliases")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_static_library")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_dylib_library", "rust_library")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
 
 package(default_visibility = ["//visibility:public"])
@@ -53,6 +53,7 @@ rust_library(
         "//crates/character:dust_character",
         "//crates/ui:dust_ui",
         "//crates/input:dust_input",
+        "//crates/js:dust_js",
     ],
     rustc_env_files = [":cargo_toml_env_vars"],
     aliases = aliases(),
@@ -77,7 +78,8 @@ rust_binary(
     }),
 )
 
-rust_static_library(
+# The game as a Rust dylib, for the macOS app bundle (//apple:Dust)
+rust_dylib_library(
     name = "dust_entry",
     crate_name = "dust_entry",
     crate_root = "src/entry.rs",

@@ -25,7 +25,5 @@ rust_test(
     name = "dust_js_test",
     crate = ":dust_js",
     aliases = aliases(normal_dev = True),
-    # dust_v8 is a Rust dylib, which links the standard library dynamically.
-    link_std_dylib = True,
     deps = all_crate_deps(normal_dev = True),
 )

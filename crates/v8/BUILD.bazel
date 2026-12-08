@@ -10,7 +10,7 @@ cargo_toml_env_vars(
 )
 
 # A Rust dylib holding V8 (see src/lib.rs). It links the standard library dynamically,
-# so a binary that uses it must too: set `link_std_dylib = True` on it.
+# so a binary that uses it must too, as .bazelrc has every target do.
 rust_dylib_library(
     name = "dust_v8",
     crate_name = "dust_v8",
@@ -27,7 +27,6 @@ rust_test(
     name = "dylib_test",
     srcs = ["tests/dylib.rs"],
     edition = "2024",
-    link_std_dylib = True,
     deps = [":dust_v8"],
 )
 
@@ -35,7 +34,6 @@ rust_test(
     name = "host_object_test",
     srcs = ["tests/host_object.rs"],
     edition = "2024",
-    link_std_dylib = True,
     deps = [":dust_v8"],
 )
 
@@ -43,7 +41,6 @@ rust_test(
     name = "function_test",
     srcs = ["tests/function.rs"],
     edition = "2024",
-    link_std_dylib = True,
     deps = [":dust_v8"],
 )
 
@@ -51,6 +48,5 @@ rust_test(
     name = "object_test",
     srcs = ["tests/object.rs"],
     edition = "2024",
-    link_std_dylib = True,
     deps = [":dust_v8"],
 )

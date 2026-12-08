@@ -1,8 +1,8 @@
 //! The console's socket. Started with `DUST_CONSOLE_SOCKET` set to a path, the
 //! game listens on a Unix domain socket there (Windows has them too, AF_UNIX,
-//! since Windows 10 1803) and runs the command lines sent to it, as the
-//! console's prompt runs those typed there, answering each with what it
-//! printed. `dustctl` sends them.
+//! since Windows 10 1803) and runs the lines of JavaScript sent to it, as the
+//! console's prompt runs those typed there, answering each with its value.
+//! `dustctl` sends them.
 //!
 //! The protocol is plain text. A client sends console lines, each ended by a
 //! newline, as they would be typed at the prompt. The console answers each, in
@@ -10,14 +10,15 @@
 //! bytes of output and a newline:
 //!
 //! ```text
-//! → echo hello world
+//! → 'hello ' + 'world'
 //! ← ok 11
 //! ← hello world
 //! ```
 //!
 //! The length is the output's size in bytes, without the newline that ends
-//! the answer, so the output can hold newlines of its own. A command that
-//! failed answers `err`, with why it failed as its output.
+//! the answer, so the output can hold newlines of its own. A line that threw
+//! answers `err`, with what it threw as its output, and an empty line answers
+//! `ok` with nothing.
 //!
 //! Between answers, the game also sends each message logged while the client
 //! is connected, as it's logged, the same way with `log`: the message as text,
@@ -26,11 +27,8 @@
 //! than [`MAX_ROWS`](super::MAX_ROWS) messages behind loses the oldest.
 //!
 //! ```text
-//! → log -l warn hi
-//! ← log 55
-//! ← 0.699  WARN command{line="log -l warn hi"}: console: hi
-//! ← ok 0
-//! ←
+//! ← log 31
+//! ← 12.345  WARN dust: an example
 //! ```
 //!
 //! Tasks on the UI thread serve the socket for as long as the app runs, whether
@@ -55,7 +53,7 @@ use uds_windows::UnixStream;
 #[cfg(windows)]
 use self::windows::UnixListener;
 use super::ConsoleLog;
-use super::command::{self, Outcome};
+use super::command;
 
 /// Runs the console commands sent to a Unix domain socket at the path
 /// `DUST_CONSOLE_SOCKET` names, if it's set, for as long as the app runs, and
@@ -166,14 +164,12 @@ async fn accept(listener: Async<UnixListener>, log: ConsoleLog, cx: &mut AsyncAp
                     let line = line.strip_suffix(b"\r").unwrap_or(line);
                     let line = String::from_utf8_lossy(line);
                     let answer = if line.trim().is_empty() {
-                        Ok(Outcome::Nothing)
+                        Ok(String::new())
                     } else {
                         command::run(&line, cx).await
                     };
                     let answer = match answer {
-                        Ok(Outcome::Output(output)) => ("ok", output),
-                        // There's no view here to clear.
-                        Ok(Outcome::Nothing | Outcome::Clear) => ("ok", String::new()),
+                        Ok(output) => ("ok", output),
                         Err(error) => ("err", error),
                     };
                     answer_sender.unbounded_send(answer).ok();

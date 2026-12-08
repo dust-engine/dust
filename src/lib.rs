@@ -221,7 +221,9 @@ fn build_app(app: &mut bevy::app::App, loader: pumicite::ash::Entry) {
     // Dust plugins
     app.add_plugins(dust_pbr::PbrRenderPlugin)
         .add_plugins(dust_vox::VoxPlugin)
-        .add_plugins(dust_devtools::GfxDebugPlugin);
+        .add_plugins(dust_devtools::GfxDebugPlugin)
+        // The console's JavaScript.
+        .add_plugins(dust_js::JsPlugin);
 
     // Physics: avian, with `VdbShape` collider pairs routed to `dust_physics`.
     // Loaded `.vox` instances come with colliders; see `dust_vox::physics`.
