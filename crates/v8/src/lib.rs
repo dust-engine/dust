@@ -9,7 +9,8 @@
 //! can't be generic or `#[inline]`, and no V8 type can be in the API. A
 //! generic function can call those that do, as host objects' interceptors do,
 //! but not the `v8` crate's own generic code that calls V8, such as the
-//! wrappers it makes of Rust callbacks, or `v8::Weak`'s `Drop`. A type
+//! wrappers it makes of Rust callbacks, or `v8::cppgc::make_garbage_collected`
+//! (which is why host objects' cells are of one type, and box their values). A type
 //! that holds V8 handles drops them in its own `Drop`, since the drop code of
 //! its fields would be compiled where it's dropped. A function that breaks
 //! this fails to link in the crate that calls it.
@@ -102,10 +103,9 @@ impl Runtime {
     }
 
     /// Runs the tasks V8 has queued for the runtime's thread, which it runs
-    /// only here. Among them are the finalizers of the weak handles to the
-    /// objects an ordinary collection has freed, which drop the host objects
-    /// among them; V8 queues tasks whenever it runs, so call this regularly,
-    /// such as once a frame.
+    /// only here. Among them is its garbage collections' work, such as the
+    /// sweeping that drops the host objects they've freed; V8 queues tasks
+    /// whenever it runs, so call this regularly, such as once a frame.
     pub fn run_tasks(&mut self) {
         let platform = v8::V8::get_current_platform();
         while v8::Platform::pump_message_loop(&platform, &self.isolate, false) {}
@@ -131,13 +131,6 @@ impl Default for Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        // Dropping the isolate runs the guaranteed finalizers of the host
-        // objects left, which drop their weak handles, after it has marked the
-        // isolate as gone: those handles then free their data without taking
-        // it from V8. V8 then finishes the collection it's marking for, if
-        // any, which would call into that data for the objects it frees, so
-        // the garbage is collected first, while the isolate is alive.
-        self.collect_garbage();
         // SAFETY: it's not used again.
         unsafe { ManuallyDrop::drop(&mut self.isolate) };
     }

@@ -4,6 +4,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::{self, ThreadId};
 
 use dust_v8::{HostObject, Key, Runtime, Scope, Thrown, Value};
 
@@ -439,39 +442,83 @@ fn drops_objects_with_the_runtime() {
     assert_eq!(dropped.get(), 1002);
 }
 
-/// The host objects an ordinary collection frees, rather than
-/// `collect_garbage`'s, are dropped when the runtime runs its tasks: their
-/// finalizers wait in its queue.
+/// Makes a new host object each time a script reads its `child`, which
+/// counts its drop, and whether it's dropped on another thread than the one
+/// that made it.
+struct Spawner {
+    dropped: Arc<AtomicUsize>,
+    elsewhere: Arc<AtomicUsize>,
+}
+
+struct Spawned {
+    thread: ThreadId,
+    dropped: Arc<AtomicUsize>,
+    elsewhere: Arc<AtomicUsize>,
+}
+
+impl HostObject for Spawner {
+    fn get<'s>(
+        &self,
+        cx: &mut Scope<'s, '_>,
+        key: Key<'_>,
+    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+        if key != Key::Name("child") {
+            return Ok(None);
+        }
+        let child = Spawned {
+            thread: thread::current().id(),
+            dropped: self.dropped.clone(),
+            elsewhere: self.elsewhere.clone(),
+        };
+        Ok(Some(cx.object(child)))
+    }
+}
+
+impl HostObject for Spawned {}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        if thread::current().id() != self.thread {
+            self.elsewhere.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The host objects V8's own collections free are dropped too, not only
+/// `collect_garbage`'s: by the collections that mark the whole heap, which
+/// V8 runs as the heap grows, on the runtime's thread.
 #[test]
-fn drops_freed_objects_when_running_tasks() {
-    let made = Rc::new(Cell::new(0));
-    let dropped = Rc::new(Cell::new(0));
+fn drops_freed_objects_in_full_collections() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let elsewhere = Arc::new(AtomicUsize::new(0));
     let mut runtime = Runtime::new();
     let context = runtime.new_context();
-    let maker = Maker {
-        made: made.clone(),
+    let spawner = Spawner {
         dropped: dropped.clone(),
+        elsewhere: elsewhere.clone(),
     };
     runtime
         .enter(&context, |cx| {
-            let maker = cx.object(maker);
-            cx.set_global("maker", maker)
+            let spawner = cx.object(spawner);
+            cx.set_global("spawner", spawner)
         })
         .unwrap();
-    // Enough to have V8 collect on its own.
     runtime
         .enter(&context, |cx| {
-            cx.eval("for (let i = 0; i < 100000; i++) maker.child; 0")
+            cx.eval("for (let i = 0; i < 1000; i++) spawner.child; 0")
         })
         .unwrap();
-    let before = dropped.get();
+    // Arrays a script keeps grow the old generation enough to have V8 mark
+    // the whole heap, more than once.
+    runtime
+        .enter(&context, |cx| {
+            cx.eval("var kept = []; for (let i = 0; i < 400; i++) kept.push(new Array(100000).fill(i)); 0")
+        })
+        .unwrap();
     runtime.run_tasks();
-    assert!(
-        dropped.get() > before,
-        "{before} of {} dropped before running tasks, {} after",
-        made.get(),
-        dropped.get()
-    );
+    assert!(dropped.load(Ordering::Relaxed) > 0, "none of 1000 dropped");
+    assert_eq!(elsewhere.load(Ordering::Relaxed), 0);
 }
 
 /// A host object with nothing but a number, which Rust reads back.

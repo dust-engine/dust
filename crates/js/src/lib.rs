@@ -6,8 +6,8 @@
 //! `NonSend<Runtime>` or `NonSendMut<Runtime>`, which Bevy runs on the thread
 //! that runs the app. That is the thread that builds its plugins, and so makes
 //! the runtime. Every frame, it runs the tasks V8 has queued for that thread
-//! ([`Runtime::run_tasks`]), such as dropping the host objects the garbage
-//! collector has freed.
+//! ([`Runtime::run_tasks`]), such as its garbage collector's, which drop the
+//! host objects it has freed.
 //!
 //! It also makes the console's context. [`eval_console_command`] runs a
 //! script there with the world lent to it ([`Lent`]), as `globalThis.world`,
