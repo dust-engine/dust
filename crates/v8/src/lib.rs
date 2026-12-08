@@ -154,6 +154,7 @@ impl Drop for Context {
 
 /// A JavaScript value, for as long as the [`Scope`] it came from.
 #[derive(Clone, Copy)]
+#[repr(transparent)]
 pub struct Value<'s>(v8::Local<'s, v8::Value>);
 
 /// A JavaScript exception: the value thrown, by a script, or by Rust code
@@ -321,6 +322,14 @@ impl<'s, 'i> Scope<'s, 'i> {
             Some(string) => Ok(Value(string.into())),
             None => Err(self.range_error("the string is too long")),
         }
+    }
+
+    /// A new array of `values`.
+    pub fn array(&mut self, values: &[Value<'s>]) -> Value<'s> {
+        // SAFETY: `Value` is a transparent wrapper of `Local<Value>`.
+        let values =
+            unsafe { &*(values as *const [Value<'s>] as *const [v8::Local<'s, v8::Value>]) };
+        Value(v8::Array::new_with_elements(&self.0, values).into())
     }
 
     /// An `Error` to throw, with `message`.
