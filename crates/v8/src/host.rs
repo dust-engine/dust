@@ -30,7 +30,7 @@
 //! while the wrapper is alive, and destroys it, and so drops the value, when
 //! it sweeps them. A function's or a member's closure lives in a wrappable
 //! the same way, wrapped by an object made to be the function's data; except
-//! a member's closure that needs no storage ([`needs_no_storage`]), which
+//! a closure that needs no storage ([`Wrappable::needs_no_storage`]), which
 //! isn't stored at all.
 
 use std::any::{Any, TypeId};
@@ -211,8 +211,13 @@ impl<T: 'static> Members<T> {
             let cx = callback.as_mut().scope();
             // SAFETY: V8 calls it only as the getter of an object of `T`'s
             // class, with `F`'s data.
-            let (this, f) = unsafe { (receiver::<T>(cx, info), closure::<F>(|| data(cx, info))) };
-            let result = catch(cx, |cx| f(this, cx));
+            let (this, f) = unsafe {
+                (
+                    receiver::<T>(cx, info),
+                    Wrappable::closure::<F>(|| data(cx, info)),
+                )
+            };
+            let result = cx.catch(|cx| f(this, cx));
             unsafe { return_call(cx, info, result) }
         }
 
@@ -237,11 +242,11 @@ impl<T: 'static> Members<T> {
             let (this, f, value) = unsafe {
                 (
                     receiver::<T>(cx, info),
-                    closure::<F>(|| data(cx, info)),
+                    Wrappable::closure::<F>(|| data(cx, info)),
                     argument(info, 0),
                 )
             };
-            let result = catch(cx, |cx| f(this, cx, value).map(|()| cx.undefined()));
+            let result = cx.catch(|cx| f(this, cx, value).map(|()| cx.undefined()));
             unsafe { return_call(cx, info, result) }
         }
 
@@ -268,11 +273,11 @@ impl<T: 'static> Members<T> {
             let (this, f, args) = unsafe {
                 (
                     receiver::<T>(cx, info),
-                    closure::<F>(|| data(cx, info)),
+                    Wrappable::closure::<F>(|| data(cx, info)),
                     arguments(info),
                 )
             };
-            let result = catch(cx, |cx| f(this, cx, &args));
+            let result = cx.catch(|cx| f(this, cx, &args));
             unsafe { return_call(cx, info, result) }
         }
 
@@ -349,6 +354,25 @@ impl Error {
             Error::TypeError(message) => cx.type_error(message),
             Error::RangeError(message) => cx.range_error(message),
         }
+    }
+
+    /// Throws the error from the callback `cx` is the scope of.
+    fn throw(&self, cx: &mut Scope) {
+        let exception = self.to_exception(cx);
+        cx.0.throw_exception(exception.0);
+    }
+
+    /// Throws the error from a fast callback, which opens a scope of its own
+    /// to throw from.
+    ///
+    /// # Safety
+    ///
+    /// `options` must be what V8 passed the fast call that's running.
+    unsafe fn throw_fast(&self, options: *mut FastApiCallbackOptions) {
+        // SAFETY: the caller's.
+        let storage = pin!(unsafe { v8::CallbackScope::new(&*options) });
+        let scope = &mut storage.init();
+        self.throw(Scope::wrap(scope));
     }
 }
 
@@ -497,7 +521,7 @@ macro_rules! method {
                         };
                     )*
                     let (this, f) =
-                        unsafe { (receiver::<T>(cx, info), closure::<F>(|| data(cx, info))) };
+                        unsafe { (receiver::<T>(cx, info), Wrappable::closure::<F>(|| data(cx, info))) };
                     unsafe { return_slow(cx, info, || f(this, $($arg),*)) }
                 }
 
@@ -514,7 +538,7 @@ macro_rules! method {
                     let (this, f) = unsafe {
                         (
                             fast_receiver(receiver, options).cast::<T>().as_ref(),
-                            closure::<F>(|| fast_data(options)),
+                            Wrappable::closure::<F>(|| fast_data(options)),
                         )
                     };
                     unsafe { return_fast(options, || f(this, $($arg),*)) }
@@ -584,7 +608,7 @@ unsafe fn return_slow<R: Returns>(
         },
         Err(panic) => Error::from_panic(panic),
     };
-    throw(cx, &error);
+    error.throw(cx);
 }
 
 /// The return value of a fast callback: what its closure returns; or, after
@@ -606,27 +630,8 @@ unsafe fn return_fast<R: Returns>(
         Err(panic) => Error::from_panic(panic),
     };
     // SAFETY: the caller's.
-    unsafe { throw_fast(options, &error) };
+    unsafe { error.throw_fast(options) };
     R::Ok::default()
-}
-
-/// Throws `error` from the callback `cx` is the scope of.
-fn throw(cx: &mut Scope, error: &Error) {
-    let exception = error.to_exception(cx);
-    cx.0.throw_exception(exception.0);
-}
-
-/// Throws `error` from a fast callback, which opens a scope of its own to
-/// throw from.
-///
-/// # Safety
-///
-/// `options` must be what V8 passed the fast call that's running.
-unsafe fn throw_fast(options: *mut FastApiCallbackOptions, error: &Error) {
-    // SAFETY: the caller's.
-    let storage = pin!(unsafe { v8::CallbackScope::new(&*options) });
-    let scope = &mut storage.init();
-    throw(Scope::wrap(scope), error);
 }
 
 /// The Rust value in the wrappable of a fast call's receiver.
@@ -666,32 +671,7 @@ unsafe fn fast_data(options: *mut FastApiCallbackOptions) -> NonNull<()> {
     wrappable.expect("a member's data wraps a wrappable").value
 }
 
-/// Whether a member's closure of the type `F` needs no storage: it captures
-/// nothing (zero-sized) and has nothing to drop. Such a closure isn't stored:
-/// its callbacks make a `&F` from a dangling pointer, which is valid because
-/// `F` is zero-sized, instead of reading it from a wrappable.
-const fn needs_no_storage<F>() -> bool {
-    mem::size_of::<F>() == 0 && !mem::needs_drop::<F>()
-}
-
-/// A member's closure: made from a dangling pointer if it needs no storage
-/// ([`needs_no_storage`]), or else read from the wrappable `data` gives.
-///
-/// # Safety
-///
-/// `data` must give the value of a wrappable of an `F`, if it's called, which
-/// lives for `'a`.
-unsafe fn closure<'a, F>(data: impl FnOnce() -> NonNull<()>) -> &'a F {
-    if needs_no_storage::<F>() {
-        // SAFETY: an `F` takes no memory, and there are no others.
-        unsafe { NonNull::<F>::dangling().as_ref() }
-    } else {
-        // SAFETY: the caller's.
-        unsafe { data().cast::<F>().as_ref() }
-    }
-}
-
-/// A class's members, as `Members` declares them for [`class`] to build.
+/// A class's members, as `Members` declares them for [`HostType::class`] to build.
 #[derive(Default)]
 struct MemberList {
     members: Vec<Member>,
@@ -710,12 +690,7 @@ impl Member {
         length: i32,
         closure: F,
     ) -> Member {
-        let closure = if needs_no_storage::<F>() {
-            mem::forget(closure);
-            None
-        } else {
-            Some(Wrappable::new(closure))
-        };
+        let closure = Wrappable::store(closure);
         Member {
             name: name.to_owned(),
             kind,
@@ -759,7 +734,7 @@ impl<'s> Scope<'s, '_> {
     /// A host object of the type's class ([`HostObject::members`]), whose
     /// Rust value is `object`.
     pub fn object<T: HostObject>(&mut self, object: T) -> Value<'s> {
-        let class = template(&mut self.0, HostType::of::<T>());
+        let class = HostType::of::<T>().template(&mut self.0);
         // SAFETY: the wrappable holds a `T`, the type of the class's members.
         unsafe { self.instantiate(class, Wrappable::new(object)) }
     }
@@ -791,7 +766,7 @@ impl<'s> Scope<'s, '_> {
         ty: &HostType,
         members: MemberList,
     ) -> ManuallyDrop<v8::Global<v8::FunctionTemplate>> {
-        let template = class(&mut self.0, name, ty, members);
+        let template = ty.class(&mut self.0, name, members);
         ManuallyDrop::new(v8::Global::new(&self.0, template))
     }
 
@@ -853,7 +828,7 @@ impl<'s> Scope<'s, '_> {
         /// # Safety
         ///
         /// V8 calls it only for a function made by `function_erased`, whose
-        /// data wraps a wrappable of an `F`.
+        /// data, unless `F` needs no storage, wraps a wrappable of an `F`.
         unsafe extern "C" fn call<F>(info: *const v8::FunctionCallbackInfo)
         where
             F: for<'a> Fn(&mut Scope<'a, '_>, &[Value<'a>]) -> Result<Value<'a>, Exception<'a>>
@@ -863,19 +838,21 @@ impl<'s> Scope<'s, '_> {
             let cx = callback.as_mut().scope();
             // SAFETY: the function, which is running, keeps its data's
             // wrappable, of an `F`, alive.
-            let (f, args) = unsafe { (data(cx, info).cast::<F>().as_ref(), arguments(info)) };
-            let result = catch(cx, |cx| f(cx, &args));
+            let (f, args) =
+                unsafe { (Wrappable::closure::<F>(|| data(cx, info)), arguments(info)) };
+            let result = cx.catch(|cx| f(cx, &args));
             unsafe { return_call(cx, info, result) }
         }
 
-        // SAFETY: the wrappable holds an `F`, which `call::<F>` reads it as.
-        unsafe { self.function_erased(call::<F>, Wrappable::new(f)) }
+        // SAFETY: the wrappable, if any, holds an `F`, which `call::<F>`
+        // reads it as.
+        unsafe { self.function_erased(call::<F>, Wrappable::store(f)) }
     }
 
     /// A JavaScript function whose callback is `call`, and whose closure is
-    /// in `wrappable`, which an object made to be its data wraps: V8 wraps
-    /// only objects of templates, not functions, but a function keeps its
-    /// data alive.
+    /// in `wrappable`, if it needs storage, which an object made to be its
+    /// data wraps: V8 wraps only objects of templates, not functions, but a
+    /// function keeps its data alive.
     ///
     /// # Safety
     ///
@@ -883,44 +860,19 @@ impl<'s> Scope<'s, '_> {
     unsafe fn function_erased(
         &mut self,
         call: v8::FunctionCallback,
-        wrappable: Wrappable,
+        wrappable: Option<Wrappable>,
     ) -> Value<'s> {
         let scope = &mut self.0;
-        let data = data_object(scope, wrappable);
+        let mut builder =
+            v8::Function::builder_raw(call).constructor_behavior(v8::ConstructorBehavior::Throw);
+        if let Some(wrappable) = wrappable {
+            builder = builder.data(wrappable.into_data(scope).into());
+        }
         // Making a function without a prototype or properties only
         // allocates, which doesn't fail: V8 aborts when it runs out of memory.
-        let function = v8::Function::builder_raw(call)
-            .data(data.into())
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope)
-            .unwrap();
+        let function = builder.build(scope).unwrap();
         Value(function.into())
     }
-}
-
-/// An object that only wraps `wrappable`, as a function's or a member's data.
-fn data_object<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    wrappable: Wrappable,
-) -> v8::Local<'s, v8::Object> {
-    let templates = scope.get_slot::<HostTemplates>().unwrap();
-    let template = match &templates.data {
-        Some(template) => v8::Local::new(scope, template),
-        None => {
-            // Of a class, as only objects of templates' classes can be
-            // wrappers.
-            let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
-            let template = class.instance_template(scope);
-            let global = v8::Global::new(scope, template);
-            scope.get_slot_mut::<HostTemplates>().unwrap().data = Some(global);
-            template
-        }
-    };
-    // Making an object of a template without properties only allocates,
-    // which doesn't fail: V8 aborts when it runs out of memory.
-    let data = template.new_instance(scope).unwrap();
-    wrappable.place_inside(scope, data);
-    data
 }
 
 /// The arguments V8 called a function or a member with, for as long as its
@@ -1082,6 +1034,67 @@ impl Wrappable {
         }
     }
 
+    /// A function's or a member's `closure` in a wrappable, unless it needs
+    /// no storage ([`needs_no_storage`](Self::needs_no_storage)).
+    fn store<F: 'static>(closure: F) -> Option<Wrappable> {
+        if Self::needs_no_storage::<F>() {
+            mem::forget(closure);
+            None
+        } else {
+            Some(Wrappable::new(closure))
+        }
+    }
+
+    /// Whether a function's or a member's closure of the type `F` needs no
+    /// storage: it captures nothing (zero-sized) and has nothing to drop. Such a
+    /// closure isn't stored: its callbacks make a `&F` from a dangling pointer,
+    /// which is valid because `F` is zero-sized, instead of reading it from a
+    /// wrappable, and its function has no data.
+    const fn needs_no_storage<F>() -> bool {
+        mem::size_of::<F>() == 0 && !mem::needs_drop::<F>()
+    }
+
+    /// A function's or a member's closure: made from a dangling pointer if it
+    /// needs no storage ([`needs_no_storage`](Self::needs_no_storage)), or
+    /// else read from the wrappable `data` gives.
+    ///
+    /// # Safety
+    ///
+    /// `data` must give the value of a wrappable of an `F`, if it's called, which
+    /// lives for `'a`.
+    unsafe fn closure<'a, F>(data: impl FnOnce() -> NonNull<()>) -> &'a F {
+        if Self::needs_no_storage::<F>() {
+            // SAFETY: an `F` takes no memory, and there are no others.
+            unsafe { NonNull::<F>::dangling().as_ref() }
+        } else {
+            // SAFETY: the caller's.
+            unsafe { data().cast::<F>().as_ref() }
+        }
+    }
+
+    /// An object that only wraps the wrappable, as a function's or a member's
+    /// data.
+    fn into_data<'s>(self, scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
+        let templates = scope.get_slot::<HostTemplates>().unwrap();
+        let template = match &templates.data {
+            Some(template) => v8::Local::new(scope, template),
+            None => {
+                // Of a class, as only objects of templates' classes can be
+                // wrappers.
+                let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
+                let template = class.instance_template(scope);
+                let global = v8::Global::new(scope, template);
+                scope.get_slot_mut::<HostTemplates>().unwrap().data = Some(global);
+                template
+            }
+        };
+        // Making an object of a template without properties only allocates,
+        // which doesn't fail: V8 aborts when it runs out of memory.
+        let data = template.new_instance(scope).unwrap();
+        self.place_inside(scope, data);
+        data
+    }
+
     /// Has `wrapper`, an object of a template, wrap `self`, which the garbage
     /// collector then keeps alive for as long as `wrapper`.
     fn place_inside(self, scope: &mut v8::PinScope, wrapper: v8::Local<v8::Object>) {
@@ -1203,15 +1216,17 @@ impl Drop for CallbackScope {
     }
 }
 
-/// Runs `f`, a call to a host object or a function, and returns what it
-/// returns, or an `Error` if it panics.
-fn catch<'s, 'i, R>(
-    cx: &mut Scope<'s, 'i>,
-    f: impl FnOnce(&mut Scope<'s, 'i>) -> Result<R, Exception<'s>>,
-) -> Result<R, Exception<'s>> {
-    match panic::catch_unwind(AssertUnwindSafe(|| f(&mut *cx))) {
-        Ok(result) => result,
-        Err(panic) => Err(Error::from_panic(panic).to_exception(cx)),
+impl<'s> Scope<'s, '_> {
+    /// Runs `f`, a call to a host object or a function, and returns what it
+    /// returns, or an `Error` if it panics.
+    fn catch<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R, Exception<'s>>,
+    ) -> Result<R, Exception<'s>> {
+        match panic::catch_unwind(AssertUnwindSafe(|| f(&mut *self))) {
+            Ok(result) => result,
+            Err(panic) => Err(Error::from_panic(panic).to_exception(self)),
+        }
     }
 }
 
@@ -1226,110 +1241,112 @@ pub(crate) struct HostTemplates {
     data: Option<v8::Global<v8::ObjectTemplate>>,
 }
 
-/// The class of the host objects of the type `ty`, made the first time, named
-/// for the type, with the members it declares.
-fn template<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ty: &HostType,
-) -> v8::Local<'s, v8::FunctionTemplate> {
-    let templates = scope.get_slot::<HostTemplates>().unwrap();
-    if let Some(template) = templates.types.get(&ty.type_id) {
-        return v8::Local::new(scope, template);
+impl HostType {
+    /// The class of the host objects of the type, made the first time, named
+    /// for the type, with the members it declares.
+    fn template<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+    ) -> v8::Local<'s, v8::FunctionTemplate> {
+        let templates = scope.get_slot::<HostTemplates>().unwrap();
+        if let Some(template) = templates.types.get(&self.type_id) {
+            return v8::Local::new(scope, template);
+        }
+        // The type's own name, without its path or generic arguments.
+        let name = (self.name)();
+        let name = name.split('<').next().unwrap_or(name);
+        let name = name.rsplit("::").next().unwrap_or(name);
+        let template = self.class(scope, name, (self.members)());
+        let global = v8::Global::new(scope, template);
+        scope
+            .get_slot_mut::<HostTemplates>()
+            .unwrap()
+            .types
+            .insert(self.type_id, global);
+        template
     }
-    // The type's own name, without its path or generic arguments.
-    let name = (ty.name)();
-    let name = name.split('<').next().unwrap_or(name);
-    let name = name.rsplit("::").next().unwrap_or(name);
-    let template = class(scope, name, ty, (ty.members)());
-    let global = v8::Global::new(scope, template);
-    scope
-        .get_slot_mut::<HostTemplates>()
-        .unwrap()
-        .types
-        .insert(ty.type_id, global);
-    template
-}
 
-/// A class named `name` of host objects of the type `ty`, with `members`:
-/// its accessors on its instance template, with one function each for getting
-/// and setting, its methods on its prototype template, and `ty`'s
-/// interceptors if `members` adds them.
-fn class<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    name: &str,
-    ty: &HostType,
-    members: MemberList,
-) -> v8::Local<'s, v8::FunctionTemplate> {
-    let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
-    class.set_class_name(v8::String::new(scope, name).unwrap());
-    // Has V8 check, for each call to a member, that the receiver is an object
-    // of the class, which the callbacks rely on.
-    let signature = v8::Signature::new(scope, class);
-    let instance = class.instance_template(scope);
-    let prototype = class.prototype_template(scope);
-    let mut accessors: Vec<(String, [Option<v8::Local<v8::FunctionTemplate>>; 2])> = Vec::new();
-    for member in members.members {
-        let mut builder = v8::FunctionTemplate::builder_raw(member.call)
-            .signature(signature)
-            .length(member.length)
-            .constructor_behavior(v8::ConstructorBehavior::Throw);
-        if let Some(wrappable) = member.closure {
-            builder = builder.data(data_object(scope, wrappable).into());
-        }
-        let function = if member.fast.is_empty() {
-            builder.build(scope)
-        } else {
-            builder.build_fast(scope, member.fast)
-        };
-        let side = match member.kind {
-            MemberKind::Getter => 0,
-            MemberKind::Setter => 1,
-            MemberKind::Method => {
-                let key = v8::String::new(scope, &member.name).unwrap();
-                prototype.set_with_attr(
-                    key.into(),
-                    function.into(),
-                    v8::PropertyAttribute::DONT_ENUM,
-                );
-                continue;
+    /// A class named `name` of host objects of the type, with `members`:
+    /// its accessors on its instance template, with one function each for getting
+    /// and setting, its methods on its prototype template, and the type's
+    /// interceptors if `members` adds them.
+    fn class<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        name: &str,
+        members: MemberList,
+    ) -> v8::Local<'s, v8::FunctionTemplate> {
+        let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
+        class.set_class_name(v8::String::new(scope, name).unwrap());
+        // Has V8 check, for each call to a member, that the receiver is an object
+        // of the class, which the callbacks rely on.
+        let signature = v8::Signature::new(scope, class);
+        let instance = class.instance_template(scope);
+        let prototype = class.prototype_template(scope);
+        let mut accessors: Vec<(String, [Option<v8::Local<v8::FunctionTemplate>>; 2])> = Vec::new();
+        for member in members.members {
+            let mut builder = v8::FunctionTemplate::builder_raw(member.call)
+                .signature(signature)
+                .length(member.length)
+                .constructor_behavior(v8::ConstructorBehavior::Throw);
+            if let Some(wrappable) = member.closure {
+                builder = builder.data(wrappable.into_data(scope).into());
             }
-        };
-        match accessors.iter_mut().find(|(name, _)| *name == member.name) {
-            Some((_, sides)) => sides[side] = Some(function),
-            None => {
-                let mut sides = [None, None];
-                sides[side] = Some(function);
-                accessors.push((member.name, sides));
+            let function = if member.fast.is_empty() {
+                builder.build(scope)
+            } else {
+                builder.build_fast(scope, member.fast)
+            };
+            let side = match member.kind {
+                MemberKind::Getter => 0,
+                MemberKind::Setter => 1,
+                MemberKind::Method => {
+                    let key = v8::String::new(scope, &member.name).unwrap();
+                    prototype.set_with_attr(
+                        key.into(),
+                        function.into(),
+                        v8::PropertyAttribute::DONT_ENUM,
+                    );
+                    continue;
+                }
+            };
+            match accessors.iter_mut().find(|(name, _)| *name == member.name) {
+                Some((_, sides)) => sides[side] = Some(function),
+                None => {
+                    let mut sides = [None, None];
+                    sides[side] = Some(function);
+                    accessors.push((member.name, sides));
+                }
             }
         }
+        for (name, [getter, setter]) in accessors {
+            let key = v8::String::new(scope, &name).unwrap();
+            instance.set_accessor_property(
+                key.into(),
+                getter,
+                setter,
+                v8::PropertyAttribute::DONT_DELETE,
+            );
+        }
+        if members.named {
+            instance.set_named_property_handler(
+                v8::NamedPropertyHandlerConfiguration::new()
+                    .getter_raw(self.named_get)
+                    .setter_raw(self.named_set)
+                    .enumerator_raw(self.named_keys)
+                    .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS),
+            );
+        }
+        if members.indexed {
+            instance.set_indexed_property_handler(
+                v8::IndexedPropertyHandlerConfiguration::new()
+                    .getter_raw(self.indexed_get)
+                    .setter_raw(self.indexed_set)
+                    .enumerator_raw(self.indexed_keys),
+            );
+        }
+        class
     }
-    for (name, [getter, setter]) in accessors {
-        let key = v8::String::new(scope, &name).unwrap();
-        instance.set_accessor_property(
-            key.into(),
-            getter,
-            setter,
-            v8::PropertyAttribute::DONT_DELETE,
-        );
-    }
-    if members.named {
-        instance.set_named_property_handler(
-            v8::NamedPropertyHandlerConfiguration::new()
-                .getter_raw(ty.named_get)
-                .setter_raw(ty.named_set)
-                .enumerator_raw(ty.named_keys)
-                .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS),
-        );
-    }
-    if members.indexed {
-        instance.set_indexed_property_handler(
-            v8::IndexedPropertyHandlerConfiguration::new()
-                .getter_raw(ty.indexed_get)
-                .setter_raw(ty.indexed_set)
-                .enumerator_raw(ty.indexed_keys),
-        );
-    }
-    class
 }
 
 /// The constructor of the classes here, which scripts can access as a host
@@ -1543,7 +1560,7 @@ impl HostType {
                 return v8::Intercepted::kNo;
             };
             let object = unsafe { object_of::<T, _>(cx, info) };
-            let result = catch(cx, |cx| object.get(cx, Key::Name(&name)));
+            let result = cx.catch(|cx| object.get(cx, Key::Name(&name)));
             unsafe { return_get(cx, info, result) }
         }
 
@@ -1554,7 +1571,7 @@ impl HostType {
             let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
             let cx = callback.as_mut().scope();
             let object = unsafe { object_of::<T, _>(cx, info) };
-            let result = catch(cx, |cx| object.get(cx, Key::Index(index)));
+            let result = cx.catch(|cx| object.get(cx, Key::Index(index)));
             unsafe { return_get(cx, info, result) }
         }
 
@@ -1572,7 +1589,7 @@ impl HostType {
             // SAFETY: V8 passed `value` to this setter.
             let value = Value(unsafe { cx.0.unseal(value) });
             let object = unsafe { object_of::<T, _>(cx, info) };
-            let result = catch(cx, |cx| object.set(cx, Key::Name(&name), value));
+            let result = cx.catch(|cx| object.set(cx, Key::Name(&name), value));
             unsafe { return_set(cx, info, result) }
         }
 
@@ -1586,7 +1603,7 @@ impl HostType {
             // SAFETY: V8 passed `value` to this setter.
             let value = Value(unsafe { cx.0.unseal(value) });
             let object = unsafe { object_of::<T, _>(cx, info) };
-            let result = catch(cx, |cx| object.set(cx, Key::Index(index), value));
+            let result = cx.catch(|cx| object.set(cx, Key::Index(index), value));
             unsafe { return_set(cx, info, result) }
         }
 
@@ -1596,7 +1613,7 @@ impl HostType {
             let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
             let cx = callback.as_mut().scope();
             let object = unsafe { object_of::<T, _>(cx, info) };
-            let result = catch(cx, |cx| object.keys(cx));
+            let result = cx.catch(|cx| object.keys(cx));
             unsafe { return_keys(cx, info, result, false) }
         }
 
@@ -1606,7 +1623,7 @@ impl HostType {
             let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
             let cx = callback.as_mut().scope();
             let object = unsafe { object_of::<T, _>(cx, info) };
-            let result = catch(cx, |cx| object.keys(cx));
+            let result = cx.catch(|cx| object.keys(cx));
             unsafe { return_keys(cx, info, result, true) }
         }
         const {
