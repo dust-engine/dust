@@ -1,0 +1,398 @@
+//! Classes of host objects: their typed and JavaScript members, and classes
+//! made at runtime, here, outside the dust_v8 dylib, which calls them.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use dust_v8::{Context, Exception, HostObject, Key, Members, Runtime, Scope, Thrown, Value};
+
+/// A point, whose members are typed but for its name.
+struct Point {
+    x: Cell<f64>,
+    y: Cell<f64>,
+    name: String,
+}
+
+impl Point {
+    fn new(x: f64, y: f64, name: &str) -> Point {
+        Point {
+            x: Cell::new(x),
+            y: Cell::new(y),
+            name: name.to_owned(),
+        }
+    }
+}
+
+impl HostObject for Point {
+    fn members(members: &mut Members<Self>) {
+        members.getter("x", |point: &Point| point.x.get());
+        members.setter("x", |point: &Point, x: f64| point.x.set(x));
+        members.getter("y", |point: &Point| point.y.get());
+        members.js_getter("name", |point, cx| cx.string(&point.name));
+        members.method("scale", |point: &Point, factor: f64| {
+            point.x.set(point.x.get() * factor);
+            point.y.set(point.y.get() * factor);
+        });
+        members.method("dot", |point: &Point, x: f64, y: f64| {
+            point.x.get() * x + point.y.get() * y
+        });
+        members.method("isOrigin", |point: &Point| {
+            point.x.get() == 0.0 && point.y.get() == 0.0
+        });
+        members.method("sqrtX", |point: &Point| {
+            let x = point.x.get();
+            if x < 0.0 {
+                return Err(Exception::RangeError("x is negative".into()));
+            }
+            Ok(x.sqrt())
+        });
+        members.method("fail", |_: &Point, fail: bool| -> f64 {
+            if fail {
+                panic!("asked to");
+            }
+            1.0
+        });
+        members.method("int", |_: &Point, value: i32| value);
+        members.method("uint", |_: &Point, value: u32| value);
+        members.method("float", |_: &Point, value: f32| value);
+        members.method("bool", |_: &Point, value: bool| value);
+        members.js_method("plus", |point, cx, args| {
+            let Some(other) = args.first().and_then(|other| other.as_host::<Point>(cx)) else {
+                return Err(cx.type_error("not a point"));
+            };
+            let sum = Point::new(
+                point.x.get() + other.x.get(),
+                point.y.get() + other.y.get(),
+                "sum",
+            );
+            Ok(cx.object(sum))
+        });
+    }
+}
+
+/// A runtime with a context whose `p` is a `Point` at (3, 4).
+fn runtime() -> (Runtime, Context) {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    runtime
+        .enter(&context, |cx| {
+            let point = cx.object(Point::new(3.0, 4.0, "p"));
+            cx.set_global("p", point)
+        })
+        .unwrap();
+    (runtime, context)
+}
+
+fn eval(runtime: &mut Runtime, context: &Context, source: &str) -> Result<String, String> {
+    runtime.enter(context, |cx| cx.eval(source))
+}
+
+/// `expression`'s value, once on its own and once after it ran 100,000
+/// times, enough for V8 to optimize the loop and call typed members straight
+/// from it.
+fn cold_and_hot(runtime: &mut Runtime, context: &Context, expression: &str) -> [String; 2] {
+    let cold = eval(runtime, context, expression).unwrap_or_else(|error| error);
+    let hot = format!(
+        "(function () {{ let last; for (let i = 0; i < 100000; i++) last = {expression}; return last; }})()"
+    );
+    let hot = eval(runtime, context, &hot).unwrap_or_else(|error| error);
+    [cold, hot]
+}
+
+/// Typed getters, setters and methods take and return Rust's numbers and
+/// booleans, the same whether V8 has optimized the code that calls them.
+#[test]
+fn calls_typed_members() {
+    let (mut runtime, context) = runtime();
+    let rt = &mut runtime;
+    assert_eq!(cold_and_hot(rt, &context, "p.x"), ["3", "3"]);
+    assert_eq!(cold_and_hot(rt, &context, "p.dot(1, 2)"), ["11", "11"]);
+    assert_eq!(
+        cold_and_hot(rt, &context, "p.isOrigin()"),
+        ["false", "false"]
+    );
+    assert_eq!(
+        cold_and_hot(rt, &context, "p.sqrtX()"),
+        ["1.7320508075688772", "1.7320508075688772"]
+    );
+    assert_eq!(cold_and_hot(rt, &context, "(p.x = 3, p.x)"), ["3", "3"]);
+    assert_eq!(
+        cold_and_hot(rt, &context, "p.scale(1)"),
+        ["undefined", "undefined"]
+    );
+    assert_eq!(
+        eval(rt, &context, "p.scale(2); p.x + ',' + p.y").unwrap(),
+        "6,8"
+    );
+}
+
+/// A typed member's arguments are converted as JavaScript converts values to
+/// booleans and numbers, which can throw, and a missing one as `undefined`.
+#[test]
+fn converts_arguments() {
+    let (mut runtime, context) = runtime();
+    let rt = &mut runtime;
+    for (expression, value) in [
+        ("p.int(1.9)", "1"),
+        ("p.int(-1.9)", "-1"),
+        ("p.int('7')", "7"),
+        ("p.int(2 ** 32 + 5)", "5"),
+        ("p.int()", "0"),
+        ("p.uint(-1)", "4294967295"),
+        ("p.float(0.1)", "0.10000000149011612"),
+        ("p.bool('')", "false"),
+        ("p.bool({})", "true"),
+        ("p.dot('2', null)", "6"),
+        ("p.dot()", "NaN"),
+    ] {
+        assert_eq!(
+            cold_and_hot(rt, &context, expression),
+            [value, value],
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        eval(
+            rt,
+            &context,
+            "p.dot({ valueOf() { throw new Error('no') } }, 1)"
+        )
+        .unwrap_err(),
+        "Error: no"
+    );
+}
+
+/// A typed member throws the exception it returns, and an `Error` if it
+/// panics, the same whether V8 has optimized the code that calls it.
+#[test]
+fn throws_from_typed_members() {
+    let (mut runtime, context) = runtime();
+    let rt = &mut runtime;
+    eval(rt, &context, "p.x = -1").unwrap();
+    assert_eq!(
+        cold_and_hot(rt, &context, "p.sqrtX()"),
+        ["RangeError: x is negative", "RangeError: x is negative"]
+    );
+    assert_eq!(
+        eval(
+            rt,
+            &context,
+            "p.x = 4; (function () { let sum = 0; for (let i = 0; i < 100000; i++) { \
+             if (i == 99999) p.x = -1; sum += p.sqrtX(); } return sum; })()"
+        )
+        .unwrap_err(),
+        "RangeError: x is negative"
+    );
+    assert_eq!(cold_and_hot(rt, &context, "p.fail(false)"), ["1", "1"]);
+    assert_eq!(
+        eval(
+            rt,
+            &context,
+            "(function () { let sum = 0; for (let i = 0; i < 100000; i++) \
+             sum += p.fail(i == 99999); return sum; })()"
+        )
+        .unwrap_err(),
+        "Error: panicked: asked to"
+    );
+}
+
+/// JavaScript members take a scope and JavaScript values: they make values,
+/// such as strings and other host objects, and throw any.
+#[test]
+fn calls_javascript_members() {
+    let (mut runtime, context) = runtime();
+    let rt = &mut runtime;
+    assert_eq!(eval(rt, &context, "p.name").unwrap(), "p");
+    assert_eq!(
+        eval(
+            rt,
+            &context,
+            "let sum = p.plus(p); sum.name + ' ' + sum.x + ',' + sum.y"
+        )
+        .unwrap(),
+        "sum 6,8"
+    );
+    assert_eq!(
+        eval(rt, &context, "p.plus({})").unwrap_err(),
+        "TypeError: not a point"
+    );
+}
+
+/// Members are called only on objects of their class, and aren't
+/// constructors.
+#[test]
+fn checks_receivers() {
+    let (mut runtime, context) = runtime();
+    let rt = &mut runtime;
+    let illegal = "TypeError: Illegal invocation";
+    for expression in [
+        "Object.getOwnPropertyDescriptor(p, 'x').get.call({})",
+        "Object.getOwnPropertyDescriptor(p, 'name').get.call({})",
+        "p.scale.call({}, 2)",
+        "p.plus.call(1, p)",
+        "Object.getOwnPropertyDescriptor(p, 'x').get.call(p.plus(p).constructor)",
+    ] {
+        assert_eq!(
+            cold_and_hot(rt, &context, expression),
+            [illegal, illegal],
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        eval(rt, &context, "new p.scale(2)").unwrap_err(),
+        "TypeError: p.scale is not a constructor"
+    );
+    assert_eq!(
+        eval(rt, &context, "new p.constructor()").unwrap_err(),
+        "TypeError: Illegal constructor"
+    );
+}
+
+/// Accessors are each object's own properties, which `Object.keys` and
+/// `JSON.stringify` list, and which scripts can't delete; methods are the
+/// prototype's.
+#[test]
+fn lists_accessors() {
+    let (mut runtime, context) = runtime();
+    let rt = &mut runtime;
+    assert_eq!(
+        eval(rt, &context, "JSON.stringify(Object.keys(p))").unwrap(),
+        r#"["x","y","name"]"#
+    );
+    assert_eq!(
+        eval(rt, &context, "JSON.stringify(p)").unwrap(),
+        r#"{"x":3,"y":4,"name":"p"}"#
+    );
+    assert_eq!(
+        eval(rt, &context, "JSON.stringify(Object.values(p))").unwrap(),
+        r#"[3,4,"p"]"#
+    );
+    assert_eq!(eval(rt, &context, "delete p.x; p.x").unwrap(), "3");
+    assert_eq!(
+        eval(
+            rt,
+            &context,
+            "'dot' in p && !Object.keys(p).includes('dot')"
+        )
+        .unwrap(),
+        "true"
+    );
+    assert_eq!(eval(rt, &context, "p").unwrap(), "#<Point>");
+}
+
+/// Counts its drops.
+struct Guard(Rc<Cell<usize>>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+/// A record of numbers, whose classes, made at runtime, name its fields, and
+/// whose elements it answers by index.
+struct Record(Vec<f64>);
+
+impl HostObject for Record {
+    fn get<'s>(
+        &self,
+        cx: &mut Scope<'s, '_>,
+        key: Key<'_>,
+    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+        Ok(match key {
+            Key::Index(index) => self.0.get(index as usize).map(|&value| cx.number(value)),
+            Key::Name(_) => None,
+        })
+    }
+
+    fn keys<'s>(&self, _: &mut Scope<'s, '_>) -> Result<Vec<String>, Thrown<'s>> {
+        Ok((0..self.0.len()).map(|index| index.to_string()).collect())
+    }
+}
+
+/// A class made at runtime has the members it was given, whose closures can
+/// capture values, which the runtime drops with it; and its objects are
+/// recognized as their type's.
+#[test]
+fn makes_classes_at_runtime() {
+    let dropped = Rc::new(Cell::new(0));
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let class = runtime.enter(&context, |cx| {
+        let guard = Guard(dropped.clone());
+        let class = cx.class::<Record>("Vec3", |members| {
+            for (index, name) in ["x", "y", "z"].into_iter().enumerate() {
+                members.getter(name, move |record: &Record| record.0[index]);
+            }
+            members.method("guarded", move |_: &Record| guard.0.get() as f64);
+            members.indexed();
+        });
+        let vector = cx.instance(&class, Record(vec![1.0, 2.0, 3.0]));
+        cx.set_global("v", vector).unwrap();
+        class
+    });
+    let rt = &mut runtime;
+    assert_eq!(
+        cold_and_hot(rt, &context, "v.x + v.y * 10 + v.z * 100"),
+        ["321", "321"]
+    );
+    assert_eq!(cold_and_hot(rt, &context, "v[2]"), ["3", "3"]);
+    assert_eq!(cold_and_hot(rt, &context, "v.guarded()"), ["0", "0"]);
+    assert_eq!(eval(rt, &context, "v").unwrap(), "#<Vec3>");
+    assert_eq!(
+        eval(rt, &context, "JSON.stringify(Object.keys(v))").unwrap(),
+        r#"["0","1","2","x","y","z"]"#
+    );
+    let recognized = runtime.enter(&context, |cx| {
+        let other = cx.instance(&class, Record(vec![4.0]));
+        other.as_host::<Record>(cx).map(|record| record.0.clone())
+    });
+    assert_eq!(recognized, Some(vec![4.0]));
+    assert_eq!(dropped.get(), 0);
+    drop(runtime);
+    assert_eq!(dropped.get(), 1);
+    drop(class);
+}
+
+/// A class can ask for named properties too: declared members still work,
+/// and the others reach `get`.
+struct Mixed;
+
+impl HostObject for Mixed {
+    fn members(members: &mut Members<Self>) {
+        members.getter("declared", |_: &Mixed| 1.0);
+        members.named();
+    }
+
+    fn get<'s>(
+        &self,
+        cx: &mut Scope<'s, '_>,
+        key: Key<'_>,
+    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+        Ok(match key {
+            Key::Name("dynamic") => Some(cx.number(2.0)),
+            _ => None,
+        })
+    }
+}
+
+#[test]
+fn mixes_members_and_named_properties() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    runtime
+        .enter(&context, |cx| {
+            let mixed = cx.object(Mixed);
+            cx.set_global("m", mixed)
+        })
+        .unwrap();
+    let rt = &mut runtime;
+    assert_eq!(
+        cold_and_hot(rt, &context, "m.declared + m.dynamic"),
+        ["3", "3"]
+    );
+    assert_eq!(
+        cold_and_hot(rt, &context, "m[0]"),
+        ["undefined", "undefined"]
+    );
+}

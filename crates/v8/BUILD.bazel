@@ -45,6 +45,13 @@ rust_test(
 )
 
 rust_test(
+    name = "class_test",
+    srcs = ["tests/class.rs"],
+    edition = "2024",
+    deps = [":dust_v8"],
+)
+
+rust_test(
     name = "object_test",
     srcs = ["tests/object.rs"],
     edition = "2024",

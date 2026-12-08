@@ -24,6 +24,13 @@
 //! functions made of Rust closures ([`Scope::function`]). The garbage
 //! collector drops both with their JavaScript objects.
 //!
+//! A host object's type declares the members of its class ([`Members`]):
+//! accessors and methods, which V8 calls without asking the object. Typed
+//! ones, which take and return Rust numbers and booleans, V8 calls straight
+//! from optimized code, as fast API calls, many times faster than the others.
+//! A class can also be made at runtime ([`Scope::class`]), for members known
+//! only then, such as a reflected type's fields.
+//!
 //! Rust reads the values scripts pass it, objects and arrays among them
 //! ([`Object`], [`Array`]), without converting them.
 
@@ -33,7 +40,7 @@ use std::mem::ManuallyDrop;
 use std::sync::Once;
 
 use host::HostTemplates;
-pub use host::{HostObject, Key};
+pub use host::{Class, Exception, HostObject, Key, Members, Method, Primitive, Returns};
 
 /// A JavaScript runtime: a heap, and the scripts that run in it, on the
 /// thread that made it. Its scripts run in [`Context`]s, which it makes.
