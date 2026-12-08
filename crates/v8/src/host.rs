@@ -37,11 +37,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
-use std::mem::{self, ManuallyDrop};
+use std::mem::{self, ManuallyDrop, MaybeUninit};
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::{Pin, pin};
 use std::ptr::NonNull;
 
+use smallvec::SmallVec;
 use v8::fast_api::{
     CFunction, CFunctionInfo, CTypeInfo, FastApiCallbackOptions, Int64Representation, Type,
 };
@@ -50,6 +51,10 @@ use crate::{Scope, Thrown, Value};
 
 /// The tag the objects here wrap their cells with.
 const CELL_TAG: u16 = 1;
+
+/// The longest property name, in bytes of UTF-8, that an interceptor reads
+/// without allocating.
+const NAME_BUFFER: usize = 128;
 
 /// A JavaScript object whose properties are Rust's.
 ///
@@ -890,12 +895,12 @@ fn data_object<'s>(scope: &mut v8::PinScope<'s, '_>, cell: HostCell) -> v8::Loca
 }
 
 /// The arguments V8 called a function or a member with, for as long as its
-/// scope.
+/// scope: the first few inline, so that most calls don't allocate.
 ///
 /// # Safety
 ///
 /// `info` must be what V8 passed the call that's running.
-unsafe fn arguments<'s>(info: *const v8::FunctionCallbackInfo) -> Vec<Value<'s>> {
+unsafe fn arguments<'s>(info: *const v8::FunctionCallbackInfo) -> SmallVec<[Value<'s>; 8]> {
     // SAFETY: the caller's.
     let args = v8::FunctionCallbackArguments::from_function_callback_info(unsafe { &*info });
     (0..args.length()).map(|i| Value(args.get(i))).collect()
@@ -1323,16 +1328,21 @@ impl HostType {
         }
 
         /// The name of a property an interceptor was called for, if it's a
-        /// string. Symbols aren't intercepted (`ONLY_INTERCEPT_STRINGS`).
+        /// string, in `buffer` if it fits, as most do, rather than allocated.
+        /// Symbols aren't intercepted (`ONLY_INTERCEPT_STRINGS`).
         ///
         /// # Safety
         ///
         /// `key` must be the key V8 passed the interceptor `cx` is for.
-        unsafe fn property_name(cx: &mut Scope, key: v8::SealedLocal<v8::Name>) -> Option<String> {
+        unsafe fn property_name<'a>(
+            cx: &mut Scope,
+            key: v8::SealedLocal<v8::Name>,
+            buffer: &'a mut [MaybeUninit<u8>; NAME_BUFFER],
+        ) -> Option<Cow<'a, str>> {
             // SAFETY: the caller's.
             let key = unsafe { cx.0.unseal(key) };
             let key = v8::Local::<v8::String>::try_from(key).ok()?;
-            Some(key.to_rust_string_lossy(&cx.0))
+            Some(key.to_rust_cow_lossy(&mut cx.0, buffer))
         }
 
         /// Returns what a getter got to V8.
@@ -1484,7 +1494,8 @@ impl HostType {
         ) -> v8::Intercepted {
             let mut frame = pin!(unsafe { Frame::interceptor(info.cast()) });
             let cx = frame.as_mut().scope();
-            let Some(name) = (unsafe { property_name(cx, key) }) else {
+            let mut buffer = [MaybeUninit::uninit(); NAME_BUFFER];
+            let Some(name) = (unsafe { property_name(cx, key, &mut buffer) }) else {
                 return v8::Intercepted::kNo;
             };
             let object = unsafe { object_of::<T, _>(cx, info) };
@@ -1510,7 +1521,8 @@ impl HostType {
         ) -> v8::Intercepted {
             let mut frame = pin!(unsafe { Frame::interceptor(info.cast()) });
             let cx = frame.as_mut().scope();
-            let Some(name) = (unsafe { property_name(cx, key) }) else {
+            let mut buffer = [MaybeUninit::uninit(); NAME_BUFFER];
+            let Some(name) = (unsafe { property_name(cx, key, &mut buffer) }) else {
                 return v8::Intercepted::kNo;
             };
             // SAFETY: V8 passed `value` to this setter.

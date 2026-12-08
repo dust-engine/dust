@@ -105,3 +105,11 @@ debug = true
 
 [profile.dev.package.dust_vdb]
 opt-level = 3
+
+# One codegen unit, so that dust_v8's hot paths, such as a call from a script,
+# inline rusty_v8's generic code wherever it is: across units, rustc inlines only
+# `#[inline]` functions, so which unit code lands in, which any change can move,
+# made calls a few nanoseconds faster or slower. crates/v8/BUILD.bazel does the
+# same for Bazel.
+[profile.release.package.dust_v8]
+codegen-units = 1

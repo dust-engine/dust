@@ -21,6 +21,17 @@ rust_dylib_library(
     aliases = aliases(),
     deps = all_crate_deps(normal = True),
     rustc_env_files = [":cargo_toml_env_vars"],
+    # One codegen unit in optimized builds, as Cargo.toml's release profile has,
+    # which says why.
+    rustc_flags = select({
+        ":opt": ["-Ccodegen-units=1"],
+        "//conditions:default": [],
+    }),
+)
+
+config_setting(
+    name = "opt",
+    values = {"compilation_mode": "opt"},
 )
 
 rust_test(

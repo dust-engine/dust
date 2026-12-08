@@ -39,6 +39,9 @@ impl HostObject for Functions {
                 Ok(cx.number(number * 2.0))
             }),
             Key::Name("count") => cx.function(|cx, args| Ok(cx.number(args.len() as f64))),
+            Key::Name("last") => {
+                cx.function(|cx, args| Ok(args.last().copied().unwrap_or(cx.undefined())))
+            }
             Key::Name("panic") => cx.function(|_, _| panic!("no function")),
             Key::Name("tick") => {
                 let ticks = self.ticks.clone();
@@ -75,6 +78,14 @@ fn calls_with_arguments() {
     assert_eq!(eval("fns.double(21)"), "42");
     assert_eq!(eval("fns.count()"), "0");
     assert_eq!(eval("fns.count(1, 'a', null)"), "3");
+    // More arguments than a call keeps without allocating.
+    assert_eq!(eval("fns.count(1, 2, 3, 4, 5, 6, 7, 8)"), "8");
+    assert_eq!(eval("fns.count(1, 2, 3, 4, 5, 6, 7, 8, 9)"), "9");
+    assert_eq!(eval("fns.last(1, 2, 3, 4, 5, 6, 7, 8)"), "8");
+    assert_eq!(
+        eval("fns.last(...Array.from({ length: 20 }, (_, i) => i))"),
+        "19"
+    );
     assert_eq!(eval("typeof fns.double"), "function");
     assert_eq!(eval("fns.double.call(null, 4)"), "8");
     assert_eq!(eval("[1, 2].map(n => fns.double(n)).join()"), "2,4");

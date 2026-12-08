@@ -212,6 +212,40 @@ fn sets_properties() {
     );
 }
 
+/// Names of any length reach a host object whole, ASCII or not, those longer
+/// than the buffer an interceptor reads them into too.
+#[test]
+fn reads_names_of_any_length() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let store = Store::default();
+    let stored = store.0.clone();
+    runtime
+        .enter(&context, |cx| {
+            let store = cx.object(store);
+            cx.set_global("store", store)
+        })
+        .unwrap();
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
+    eval(
+        "store['é'] = 1; store['😀'] = 2; store['x'.repeat(200)] = 3; \
+         store['é'.repeat(100)] = 4",
+    );
+    assert_eq!(
+        *stored.borrow(),
+        BTreeMap::from([
+            ("x".repeat(200), Stored::Number(3.0)),
+            ("é".to_owned(), Stored::Number(1.0)),
+            ("é".repeat(100), Stored::Number(4.0)),
+            ("😀".to_owned(), Stored::Number(2.0)),
+        ])
+    );
+    assert_eq!(
+        eval("[store['é'], store['😀'], store['x'.repeat(200)], store['é'.repeat(100)]].join()"),
+        "1,2,3,4"
+    );
+}
+
 /// `Object.keys` lists the keys a host object gives, with its ordinary
 /// properties.
 #[test]
