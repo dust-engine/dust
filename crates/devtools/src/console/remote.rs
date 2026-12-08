@@ -1,13 +1,14 @@
 //! The console's socket. Started with `DUST_CONSOLE_SOCKET` set to a path, the
 //! game listens on a Unix domain socket there (Windows has them too, AF_UNIX,
 //! since Windows 10 1803) and runs the lines of JavaScript sent to it, as the
-//! console's prompt runs those typed there, answering each with its value.
+//! console's prompt runs those typed there, responding to each with its
+//! value.
 //! `dustctl` sends them.
 //!
 //! The protocol is plain text. A client sends console lines, each ended by a
-//! newline, as they would be typed at the prompt. The console answers each, in
-//! order, with a status line, `ok <length>` or `err <length>`, then that many
-//! bytes of output and a newline:
+//! newline, as they would be typed at the prompt. The console responds to
+//! each, in order, with a status line, `ok <length>` or `err <length>`, then
+//! that many bytes of output and a newline:
 //!
 //! ```text
 //! → 'hello ' + 'world'
@@ -16,14 +17,14 @@
 //! ```
 //!
 //! The length is the output's size in bytes, without the newline that ends
-//! the answer, so the output can hold newlines of its own. A line that threw
-//! answers `err`, with what it threw as its output, and an empty line answers
-//! `ok` with nothing.
+//! the response, so the output can hold newlines of its own. The response to
+//! a line that threw is `err`, with what it threw as its output, and to an
+//! empty line, `ok` with nothing.
 //!
-//! Between answers, the game also sends each message logged while the client
-//! is connected, as it's logged, the same way with `log`: the message as text,
-//! much as the game prints it to stderr. A line's log messages come before its
-//! answer. A client that doesn't want them skips them; one that falls more
+//! Between responses, the game also sends each message logged while the
+//! client is connected, as it's logged, the same way with `log`: the message
+//! as text, much as the game prints it to stderr. A line's log messages come
+//! before its response. A client that doesn't want them skips them; one that falls more
 //! than [`MAX_ROWS`](super::MAX_ROWS) messages behind loses the oldest.
 //!
 //! ```text
@@ -120,8 +121,8 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
     }
 }
 
-/// Serves each connection to `listener` in a task of its own, which answers
-/// the lines sent on it, and sends the messages logged to `log`, until the
+/// Serves each connection to `listener` in a task of its own, which responds
+/// to the lines sent on it, and sends the messages logged to `log`, until the
 /// client closes it.
 async fn accept(listener: Async<UnixListener>, log: ConsoleLog, cx: &mut AsyncApp) {
     loop {
@@ -142,9 +143,9 @@ async fn accept(listener: Async<UnixListener>, log: ConsoleLog, cx: &mut AsyncAp
         // The messages logged from now on.
         let logs = log.messages.activate_cloned();
         cx.spawn(async move |cx| {
-            // What to write: the answers to the lines read, and the messages
+            // What to write: the responses to the lines read, and the messages
             // logged, which the `ConsoleLayer` broadcasts as they're logged.
-            let (answer_sender, answers) = futures_channel::mpsc::unbounded();
+            let (response_sender, responses) = futures_channel::mpsc::unbounded();
             let stream = &stream;
             let read = async move {
                 let mut reader = BufReader::new(stream);
@@ -163,24 +164,26 @@ async fn accept(listener: Async<UnixListener>, log: ConsoleLog, cx: &mut AsyncAp
                     let line = request.strip_suffix(b"\n").unwrap_or(&request);
                     let line = line.strip_suffix(b"\r").unwrap_or(line);
                     let line = String::from_utf8_lossy(line);
-                    let answer = if line.trim().is_empty() {
+                    let response = if line.trim().is_empty() {
                         Ok(String::new())
                     } else {
                         command::run(&line, cx).await
                     };
-                    let answer = match answer {
+                    let response = match response {
                         Ok(output) => ("ok", output),
                         Err(error) => ("err", error),
                     };
-                    answer_sender.unbounded_send(answer).ok();
+                    response_sender.unbounded_send(response).ok();
                 }
-                // Ends the answers, and so the writing.
-                drop(answer_sender);
+                // Ends the responses, and so the writing.
+                drop(response_sender);
             };
             let write = async move {
                 let mut writer = stream;
-                // A line's log messages arrive before its answer.
-                let mut frames = logs.map(|message| ("log", message.to_string())).or(answers);
+                // A line's log messages arrive before its response.
+                let mut frames = logs
+                    .map(|message| ("log", message.to_string()))
+                    .or(responses);
                 while let Some((kind, text)) = frames.next().await {
                     // The length counts the text's bytes, without the line
                     // break after it.

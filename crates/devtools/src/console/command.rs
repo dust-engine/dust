@@ -1,7 +1,7 @@
 //! Running a console line, the same for the prompt and the socket. A line is
 //! JavaScript, which dust_js runs in its console context on the Bevy thread,
 //! with the world as `globalThis.world` (`dust_js::eval_console_command`),
-//! while the UI thread awaits the answer.
+//! while the UI thread awaits the result.
 
 use dust_ui::BevyChannel;
 use gpui::AsyncApp;

@@ -4,32 +4,32 @@
 //!
 //! The crate is a Rust dylib with V8 inside, so code compiled into the crates
 //! that use it can't call V8: V8's own functions are hidden inside the dylib,
-//! and the `v8` crate's Rust and C++ halves call each other there. A function
+//! where the `v8` crate's Rust code and C++ code call each other. A function
 //! that calls V8 must therefore be compiled here, not where it's called: it
 //! can't be generic or `#[inline]`, and no V8 type can be in the API. A
 //! generic function can call those that do, as host objects' interceptors do,
 //! but not the `v8` crate's own generic code that calls V8, such as the
 //! wrappers it makes of Rust callbacks, or `v8::cppgc::make_garbage_collected`
-//! (which is why host objects' cells are of one type, and box their values). A type
-//! that holds V8 handles drops them in its own `Drop`, since the drop code of
-//! its fields would be compiled where it's dropped. A function that breaks
-//! this fails to link in the crate that calls it.
+//! (which is why host objects' wrappables are of one type, and box their
+//! values). A type that holds V8 handles drops them in its own `Drop`, since
+//! the drop code of its fields would be compiled where it's dropped. A
+//! function that breaks this fails to link in the crate that calls it.
 //!
 //! A type that only wraps a V8 handle, as [`Value`] wraps a `v8::Local`, can
 //! be in the API: crates that use it only move it, a pointer with no drop
 //! code, and its methods are compiled here.
 //!
-//! Scripts reach Rust through [`HostObject`]s: objects whose properties are
-//! Rust's, which the crates that use this one implement; and through
-//! functions made of Rust closures ([`Scope::function`]). The garbage
+//! Scripts call Rust through [`HostObject`]s: objects whose properties are
+//! implemented in Rust, by the crates that use this one; and through
+//! functions made from Rust closures ([`Scope::function`]). The garbage
 //! collector drops both with their JavaScript objects.
 //!
 //! A host object's type declares the members of its class ([`Members`]):
-//! accessors and methods, which V8 calls without asking the object. Typed
-//! ones, which take and return Rust numbers and booleans, V8 calls straight
-//! from optimized code, as fast API calls, many times faster than the others.
-//! A class can also be made at runtime ([`Scope::class`]), for members known
-//! only then, such as a reflected type's fields.
+//! accessors and methods, which V8 calls directly. Those whose arguments and
+//! results are Rust booleans and numbers, V8 calls directly from optimized
+//! code, as fast API calls, many times faster than the others. A class can
+//! also be made at runtime ([`Scope::class`]), for members known only then,
+//! such as a reflected type's fields.
 //!
 //! Rust reads the values scripts pass it, objects and arrays among them
 //! ([`Object`], [`Array`]), without converting them.
@@ -40,19 +40,20 @@ use std::mem::ManuallyDrop;
 use std::sync::Once;
 
 use host::HostTemplates;
-pub use host::{Class, Exception, HostObject, Key, Members, Method, Primitive, Returns};
+pub use host::{Class, Error, HostObject, Key, Members, Method, Primitive, Returns};
 
-/// A JavaScript runtime: a heap, and the scripts that run in it, on the
-/// thread that made it. Its scripts run in [`Context`]s, which it makes.
+/// A JavaScript runtime, a V8 isolate: a heap, and the scripts that run in
+/// it, on the thread that made it. Its scripts run in [`Context`]s, which it
+/// makes.
 pub struct Runtime {
     // Dropped in `Drop`.
     isolate: ManuallyDrop<v8::OwnedIsolate>,
 }
 
-/// A global scope in a [`Runtime`], with globals of its own, such as the
-/// console's, or a plugin's. Scripts in it see only its globals. It runs only
-/// in the runtime that made it, while that runtime lasts, but it can be
-/// dropped after it.
+/// A V8 context: a global scope in a [`Runtime`], with global variables of
+/// its own, such as the console's, or a plugin's. Scripts in it see only its
+/// globals. It can be used only in the runtime that made it, while that
+/// runtime exists, but it can be dropped after it.
 pub struct Context {
     // Dropped in `Drop`.
     context: ManuallyDrop<v8::Global<v8::Context>>,
@@ -109,9 +110,9 @@ impl Runtime {
         f(Scope::wrap(scope));
     }
 
-    /// Runs the tasks V8 has queued for the runtime's thread, which it runs
-    /// only here. Among them is its garbage collections' work, such as the
-    /// sweeping that drops the host objects they've freed; V8 queues tasks
+    /// Runs the tasks V8 has queued for the runtime's thread, which run only
+    /// here. Among them is garbage collection work, such as the sweeping that
+    /// drops the host objects a collection has freed; V8 queues tasks
     /// whenever it runs, so call this regularly, such as once a frame.
     pub fn run_tasks(&mut self) {
         let platform = v8::V8::get_current_platform();
@@ -119,7 +120,7 @@ impl Runtime {
     }
 
     /// Has the garbage collector free all it can, now, as when the game is
-    /// short of memory. It drops the host objects among them before this
+    /// short of memory. It drops the host objects it frees before this
     /// returns.
     pub fn collect_garbage(&mut self) {
         self.isolate.low_memory_notification();
@@ -145,8 +146,8 @@ impl Drop for Runtime {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        // SAFETY: it's not used again. A handle to a context whose isolate is
-        // gone drops as nothing.
+        // SAFETY: it's not used again. Dropping a handle to a context whose
+        // isolate is gone does nothing.
         unsafe { ManuallyDrop::drop(&mut self.context) };
     }
 }
@@ -155,8 +156,9 @@ impl Drop for Context {
 #[derive(Clone, Copy)]
 pub struct Value<'s>(v8::Local<'s, v8::Value>);
 
-/// What a host object throws: an exception for the script that called it.
-pub struct Thrown<'s>(v8::Local<'s, v8::Value>);
+/// A JavaScript exception: the value thrown, by a script, or by Rust code
+/// for the script that called it, for as long as the [`Scope`] it came from.
+pub struct Exception<'s>(v8::Local<'s, v8::Value>);
 
 /// A JavaScript object, which may be an array, a function or a host object,
 /// for as long as the [`Scope`] it came from.
@@ -210,7 +212,7 @@ impl<'s> Value<'s> {
 
 // Reading an object can run code, a script's (a getter, or a proxy's trap) or
 // Rust's (a host object's interceptor), which can throw. Each read runs in a
-// `TryCatch`, so what it throws becomes the `Thrown` it returns, which Rust
+// `TryCatch`, so what it throws becomes the `Exception` it returns, which Rust
 // can throw on or ignore: an exception left pending in V8 would be thrown to
 // the script even if Rust ignored it. V8 fails a read only by throwing, as
 // nothing terminates scripts.
@@ -218,19 +220,19 @@ impl<'s> Value<'s> {
 impl<'s> Object<'s> {
     /// `object[key]`, which is `undefined` if it has no such property, or
     /// what reading it throws.
-    pub fn get(self, cx: &mut Scope<'s, '_>, key: &str) -> Result<Value<'s>, Thrown<'s>> {
+    pub fn get(self, cx: &mut Scope<'s, '_>, key: &str) -> Result<Value<'s>, Exception<'s>> {
         let key = cx.string(key)?;
         v8::tc_scope!(let scope, &mut cx.0);
         match self.0.get(scope, key.0) {
             Some(value) => Ok(Value(value)),
-            None => Err(Thrown(scope.exception().unwrap())),
+            None => Err(Exception(scope.exception().unwrap())),
         }
     }
 
     /// `Object.keys(object)`: its own enumerable keys that aren't symbols, an
     /// index as its digits, or what listing them throws, as a proxy's
     /// `ownKeys` trap can.
-    pub fn keys(self, cx: &mut Scope<'s, '_>) -> Result<Vec<String>, Thrown<'s>> {
+    pub fn keys(self, cx: &mut Scope<'s, '_>) -> Result<Vec<String>, Exception<'s>> {
         v8::tc_scope!(let scope, &mut cx.0);
         let args = v8::GetPropertyNamesArgs {
             mode: v8::KeyCollectionMode::OwnOnly,
@@ -239,7 +241,7 @@ impl<'s> Object<'s> {
             key_conversion: v8::KeyConversionMode::ConvertToString,
         };
         let Some(keys) = self.0.get_own_property_names(scope, args) else {
-            return Err(Thrown(scope.exception().unwrap()));
+            return Err(Exception(scope.exception().unwrap()));
         };
         // A new array of strings, which reading runs no code for.
         Ok((0..keys.length())
@@ -263,11 +265,11 @@ impl<'s> Array<'s> {
 
     /// `array[index]`, which is `undefined` past its end or at a hole, or what
     /// reading it throws.
-    pub fn get(self, cx: &mut Scope<'s, '_>, index: u32) -> Result<Value<'s>, Thrown<'s>> {
+    pub fn get(self, cx: &mut Scope<'s, '_>, index: u32) -> Result<Value<'s>, Exception<'s>> {
         v8::tc_scope!(let scope, &mut cx.0);
         match self.0.get_index(scope, index) {
             Some(value) => Ok(Value(value)),
-            None => Err(Thrown(scope.exception().unwrap())),
+            None => Err(Exception(scope.exception().unwrap())),
         }
     }
 
@@ -276,16 +278,18 @@ impl<'s> Array<'s> {
     }
 }
 
-impl<'s> Thrown<'s> {
-    /// Throws `value`.
-    pub fn new(value: Value<'s>) -> Thrown<'s> {
-        Thrown(value.0)
+impl<'s> Exception<'s> {
+    /// An exception whose value is `value`, which Rust code throws by
+    /// returning it as an `Err`.
+    pub fn new(value: Value<'s>) -> Exception<'s> {
+        Exception(value.0)
     }
 }
 
-/// Where Rust runs in a context: a [`HostObject`]'s methods, a function's
-/// closure ([`Scope::function`]), or [`Runtime::enter`]'s. It makes and reads
-/// the values they take and return.
+/// A V8 handle scope in a context, in which Rust code runs: a
+/// [`HostObject`]'s methods, a function's closure ([`Scope::function`]), or
+/// [`Runtime::enter`]'s. It makes and reads the values they take and return,
+/// which live as long as it.
 #[repr(transparent)]
 pub struct Scope<'s, 'i>(v8::PinScope<'s, 'i>);
 
@@ -312,7 +316,7 @@ impl<'s, 'i> Scope<'s, 'i> {
     }
 
     /// Throws a `RangeError` if `value` is too long for a JavaScript string.
-    pub fn string(&mut self, value: &str) -> Result<Value<'s>, Thrown<'s>> {
+    pub fn string(&mut self, value: &str) -> Result<Value<'s>, Exception<'s>> {
         match v8::String::new(&self.0, value) {
             Some(string) => Ok(Value(string.into())),
             None => Err(self.range_error("the string is too long")),
@@ -320,24 +324,24 @@ impl<'s, 'i> Scope<'s, 'i> {
     }
 
     /// An `Error` to throw, with `message`.
-    pub fn error(&mut self, message: &str) -> Thrown<'s> {
+    pub fn error(&mut self, message: &str) -> Exception<'s> {
         let message =
             v8::String::new(&self.0, message).unwrap_or_else(|| v8::String::empty(&self.0));
-        Thrown(v8::Exception::error(&self.0, message))
+        Exception(v8::Exception::error(&self.0, message))
     }
 
     /// A `TypeError` to throw, with `message`.
-    pub fn type_error(&mut self, message: &str) -> Thrown<'s> {
+    pub fn type_error(&mut self, message: &str) -> Exception<'s> {
         let message =
             v8::String::new(&self.0, message).unwrap_or_else(|| v8::String::empty(&self.0));
-        Thrown(v8::Exception::type_error(&self.0, message))
+        Exception(v8::Exception::type_error(&self.0, message))
     }
 
     /// A `RangeError` to throw, with `message`.
-    pub fn range_error(&mut self, message: &str) -> Thrown<'s> {
+    pub fn range_error(&mut self, message: &str) -> Exception<'s> {
         let message =
             v8::String::new(&self.0, message).unwrap_or_else(|| v8::String::empty(&self.0));
-        Thrown(v8::Exception::range_error(&self.0, message))
+        Exception(v8::Exception::range_error(&self.0, message))
     }
 
     /// Runs `source` as a script in the scope's context, as a console runs a

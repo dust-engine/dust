@@ -1,12 +1,12 @@
-//! Classes of host objects: their typed and JavaScript members, and classes
+//! Classes of host objects: their members, of both kinds, and classes
 //! made at runtime, here, outside the dust_v8 dylib, which calls them.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use dust_v8::{Context, Exception, HostObject, Key, Members, Runtime, Scope, Thrown, Value};
+use dust_v8::{Context, Error, Exception, HostObject, Key, Members, Runtime, Scope, Value};
 
-/// A point, whose members are typed but for its name.
+/// A point, whose members take and return primitives, but for its name.
 struct Point {
     x: Cell<f64>,
     y: Cell<f64>,
@@ -42,7 +42,7 @@ impl HostObject for Point {
         members.method("sqrtX", |point: &Point| {
             let x = point.x.get();
             if x < 0.0 {
-                return Err(Exception::RangeError("x is negative".into()));
+                return Err(Error::RangeError("x is negative".into()));
             }
             Ok(x.sqrt())
         });
@@ -88,8 +88,8 @@ fn eval(runtime: &mut Runtime, context: &Context, source: &str) -> Result<String
 }
 
 /// `expression`'s value, once on its own and once after it ran 100,000
-/// times, enough for V8 to optimize the loop and call typed members straight
-/// from it.
+/// times, enough for V8 to optimize the loop and call members through their
+/// fast callbacks.
 fn cold_and_hot(runtime: &mut Runtime, context: &Context, expression: &str) -> [String; 2] {
     let cold = eval(runtime, context, expression).unwrap_or_else(|error| error);
     let hot = format!(
@@ -99,10 +99,11 @@ fn cold_and_hot(runtime: &mut Runtime, context: &Context, expression: &str) -> [
     [cold, hot]
 }
 
-/// Typed getters, setters and methods take and return Rust's numbers and
-/// booleans, the same whether V8 has optimized the code that calls them.
+/// Getters, setters and methods with fast callbacks take and return Rust's
+/// numbers and booleans, the same whether V8 has optimized the code that
+/// calls them.
 #[test]
-fn calls_typed_members() {
+fn calls_members_with_primitives() {
     let (mut runtime, context) = runtime();
     let rt = &mut runtime;
     assert_eq!(cold_and_hot(rt, &context, "p.x"), ["3", "3"]);
@@ -126,7 +127,7 @@ fn calls_typed_members() {
     );
 }
 
-/// A typed member's arguments are converted as JavaScript converts values to
+/// The arguments of a member with a fast callback are converted as JavaScript converts values to
 /// booleans and numbers, which can throw, and a missing one as `undefined`.
 #[test]
 fn converts_arguments() {
@@ -162,10 +163,10 @@ fn converts_arguments() {
     );
 }
 
-/// A typed member throws the exception it returns, and an `Error` if it
+/// A member with a fast callback throws the exception it returns, and an `Error` if it
 /// panics, the same whether V8 has optimized the code that calls it.
 #[test]
-fn throws_from_typed_members() {
+fn throws_from_members_with_primitives() {
     let (mut runtime, context) = runtime();
     let rt = &mut runtime;
     eval(rt, &context, "p.x = -1").unwrap();
@@ -196,10 +197,11 @@ fn throws_from_typed_members() {
     );
 }
 
-/// JavaScript members take a scope and JavaScript values: they make values,
-/// such as strings and other host objects, and throw any.
+/// Members declared with `js_getter`, `js_setter` and `js_method` take a
+/// scope and JavaScript values: they create values, such as strings and other
+/// host objects, and throw any.
 #[test]
-fn calls_javascript_members() {
+fn calls_members_with_values() {
     let (mut runtime, context) = runtime();
     let rt = &mut runtime;
     assert_eq!(eval(rt, &context, "p.name").unwrap(), "p");
@@ -290,7 +292,7 @@ impl Drop for Guard {
 }
 
 /// A record of numbers, whose classes, made at runtime, name its fields, and
-/// whose elements it answers by index.
+/// whose elements it returns by index.
 struct Record(Vec<f64>);
 
 impl HostObject for Record {
@@ -298,14 +300,14 @@ impl HostObject for Record {
         &self,
         cx: &mut Scope<'s, '_>,
         key: Key<'_>,
-    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+    ) -> Result<Option<Value<'s>>, Exception<'s>> {
         Ok(match key {
             Key::Index(index) => self.0.get(index as usize).map(|&value| cx.number(value)),
             Key::Name(_) => None,
         })
     }
 
-    fn keys<'s>(&self, _: &mut Scope<'s, '_>) -> Result<Vec<String>, Thrown<'s>> {
+    fn keys<'s>(&self, _: &mut Scope<'s, '_>) -> Result<Vec<String>, Exception<'s>> {
         Ok((0..self.0.len()).map(|index| index.to_string()).collect())
     }
 }
@@ -354,8 +356,8 @@ fn makes_classes_at_runtime() {
     drop(class);
 }
 
-/// A class can ask for named properties too: declared members still work,
-/// and the others reach `get`.
+/// A class can have a named property interceptor too: declared members still
+/// work, and the interceptor passes the other properties to `get`.
 struct Mixed;
 
 impl HostObject for Mixed {
@@ -368,7 +370,7 @@ impl HostObject for Mixed {
         &self,
         cx: &mut Scope<'s, '_>,
         key: Key<'_>,
-    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+    ) -> Result<Option<Value<'s>>, Exception<'s>> {
         Ok(match key {
             Key::Name("dynamic") => Some(cx.number(2.0)),
             _ => None,

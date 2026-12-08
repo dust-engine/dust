@@ -79,7 +79,7 @@ pub fn console_layer() -> (ConsoleLayer, ConsoleLog) {
 }
 
 /// What listens to the [`ConsoleLayer`]'s messages starts from this: the
-/// [`Console`], and each connection to the console's socket. A message reaches
+/// [`Console`], and each connection to the console's socket. A message goes to
 /// only the receivers active when it's logged.
 #[derive(Clone)]
 pub struct ConsoleLog {
@@ -343,7 +343,7 @@ impl Console {
     }
 
     /// Runs `line`, submitted at the prompt: adds it to the history, and shows
-    /// it and its value, or what it threw. The answer shows even if the view is
+    /// it and its value, or what it threw. The result shows even if the view is
     /// gone by the time the line finishes.
     fn run(&mut self, line: String, cx: &mut Context<Self>) {
         self.transcript.remember(&line);

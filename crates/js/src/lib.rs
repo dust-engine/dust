@@ -2,16 +2,16 @@
 //! Bevy.
 //!
 //! [`JsPlugin`] puts a [`Runtime`] in the world as a NonSend resource. V8 runs
-//! a runtime only on the thread that made it, so systems reach it with
+//! a runtime only on the thread that made it, so systems access it with
 //! `NonSend<Runtime>` or `NonSendMut<Runtime>`, which Bevy runs on the thread
 //! that runs the app. That is the thread that builds its plugins, and so makes
 //! the runtime. Every frame, it runs the tasks V8 has queued for that thread
-//! ([`Runtime::run_tasks`]), such as its garbage collector's, which drop the
+//! ([`Runtime::run_tasks`]), such as the garbage collector's, which drop the
 //! host objects it has freed.
 //!
 //! It also makes the console's context. [`eval_console_command`] runs a
-//! script there with the world lent to it ([`Lent`]), as `globalThis.world`,
-//! for that call only.
+//! script there with a mutable borrow of the world, scoped to that call
+//! ([`Scoped`]), as `globalThis.world`.
 
 mod world;
 
@@ -43,10 +43,11 @@ struct Console {
 }
 
 /// Runs `source` in the console's context, as
-/// [`Scope::eval`](dust_v8::Scope::eval) does, with `world` lent to its
-/// scripts as `globalThis.world`, for this call: a new `world` each call,
-/// which reaches nothing once it returns. The runtime and the console leave
-/// the world while it's lent, and come back after.
+/// [`Scope::eval`](dust_v8::Scope::eval) does, with `world` available to its
+/// scripts as `globalThis.world` for the duration of this call: a new `world`
+/// object each call, which can't access the world once the call returns. The
+/// runtime and the console are removed from the world during the call, and
+/// inserted again after.
 ///
 /// Panics if the world has no [`JsPlugin`], or if it's called on a thread
 /// other than the app's.
@@ -54,31 +55,35 @@ pub fn eval_console_command(world: &mut World, source: &str) -> Result<String, S
     let mut runtime = world.remove_non_send::<Runtime>().unwrap();
     let console = world.remove_non_send::<Console>().unwrap();
     let result = runtime.enter(&console.context, |cx| {
-        let object = cx.object(world::World(Lent::default()));
+        let object = cx.object(world::World(Scoped::default()));
         cx.set_global("world", object)?;
-        let lent = &object
+        let scoped = &object
             .as_host::<world::World>(cx)
             .expect("`object` is a `World`")
             .0;
-        lent.lend(world, || cx.eval(source))
+        scoped.set(world, || cx.eval(source))
     });
     world.insert_non_send(console);
     world.insert_non_send(runtime);
     result
 }
 
-/// A `&mut T` lent for the length of a call, such as the world to scripts:
-/// Rust lends it, and the code that call reaches, such as a host object's
-/// methods, borrows it back.
-pub struct Lent<T>(Cell<Option<NonNull<T>>>);
+/// A `&mut T` scoped to a call, such as the world for scripts: [`set`]
+/// makes it available for the duration of a call, and the code that runs
+/// during the call, such as a host object's methods, borrows it with
+/// [`with`], one borrow at a time.
+///
+/// [`set`]: Scoped::set
+/// [`with`]: Scoped::with
+pub struct Scoped<T>(Cell<Option<NonNull<T>>>);
 
-impl<T> Default for Lent<T> {
-    fn default() -> Lent<T> {
-        Lent(Cell::new(None))
+impl<T> Default for Scoped<T> {
+    fn default() -> Scoped<T> {
+        Scoped(Cell::new(None))
     }
 }
 
-/// Puts back what a cell held, when dropped. Needed so that the value is
+/// Restores a `Cell`'s earlier value, when dropped, so that the value is
 /// restored even if `f` panics.
 struct Restore<'a, T>(&'a Cell<Option<NonNull<T>>>, Option<NonNull<T>>);
 
@@ -88,22 +93,22 @@ impl<T> Drop for Restore<'_, T> {
     }
 }
 
-impl<T> Lent<T> {
-    /// Lends `value` while `f` runs, then takes it back, leaving what was lent
-    /// before, as it does if `f` panics.
-    pub fn lend<R>(&self, value: &mut T, f: impl FnOnce() -> R) -> R {
+impl<T> Scoped<T> {
+    /// Makes `value` available while `f` runs, then restores the value set
+    /// before, if any, also if `f` panics.
+    pub fn set<R>(&self, value: &mut T, f: impl FnOnce() -> R) -> R {
         let _restore = Restore(&self.0, self.0.replace(Some(NonNull::from(value))));
         f()
     }
 
-    /// Runs `f` with the lent value, or returns `None` if nothing is lent. The
-    /// value is taken out while `f` runs, so that a `with` inside `f` finds
-    /// nothing rather than a second `&mut T`.
+    /// Runs `f` with the value set, or returns `None` if none is. The
+    /// value is taken out while `f` runs, so that a `with` inside `f` gets
+    /// `None` rather than a second `&mut T`.
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         let mut value = self.0.take()?;
         let _restore = Restore(&self.0, Some(value));
-        // SAFETY: `lend` borrows the value for as long as it's lent, and it's
-        // taken out of the cell while `f` has it, so `f`'s is its only
+        // SAFETY: `set` borrows the value for as long as it's set, and it's
+        // taken out of the `Cell` while `f` has it, so `f`'s is its only
         // reference.
         Some(f(unsafe { value.as_mut() }))
     }
@@ -118,8 +123,8 @@ mod tests {
     #[derive(Resource, Default)]
     struct Answer(Option<String>);
 
-    /// A system reaches the runtime through `NonSendMut`, and runs a script in
-    /// it.
+    /// A system accesses the runtime through `NonSendMut`, and runs a script
+    /// in it.
     #[test]
     fn systems_run_scripts() {
         let mut app = App::new();
@@ -136,7 +141,7 @@ mod tests {
     }
 
     /// The console's scripts see the world, as `world`, while
-    /// `eval_console_command` lends it.
+    /// `eval_console_command` runs.
     #[test]
     fn scripts_see_the_world() {
         let mut app = App::new();
@@ -179,9 +184,9 @@ mod tests {
         );
     }
 
-    /// A `world` a script kept reaches nothing once its call returns, in later
-    /// calls too, which have their own; nor does the last call's, between
-    /// calls.
+    /// A `world` a script kept can't access the world once its call returns,
+    /// in later calls too, which have their own; nor can the last call's,
+    /// between calls.
     #[test]
     fn worlds_last_one_call() {
         let mut app = App::new();
@@ -206,55 +211,56 @@ mod tests {
         world.insert_non_send(runtime);
     }
 
-    /// A lent value is reached once at a time, and taken back after its lend.
+    /// A value set is borrowed one borrow at a time, and unavailable after
+    /// its `set` returns.
     #[test]
-    fn lends_one_at_a_time() {
-        let lent = Lent::default();
-        assert_eq!(lent.with(|value: &mut i32| *value), None);
+    fn borrows_one_at_a_time() {
+        let scoped = Scoped::default();
+        assert_eq!(scoped.with(|value: &mut i32| *value), None);
         let mut value = 1;
-        lent.lend(&mut value, || {
+        scoped.set(&mut value, || {
             assert_eq!(
-                lent.with(|value| {
+                scoped.with(|value| {
                     *value += 1;
-                    lent.with(|_| ())
+                    scoped.with(|_| ())
                 }),
                 Some(None)
             );
-            assert_eq!(lent.with(|value| *value), Some(2));
+            assert_eq!(scoped.with(|value| *value), Some(2));
         });
-        assert_eq!(lent.with(|value| *value), None);
+        assert_eq!(scoped.with(|value| *value), None);
         assert_eq!(value, 2);
     }
 
-    /// A lend inside another lends its own value, and leaves the other's
+    /// A `set` inside another sets its own value, and restores the other's
     /// after.
     #[test]
-    fn nests_lends() {
-        let lent = Lent::default();
+    fn nests_sets() {
+        let scoped = Scoped::default();
         let (mut outer, mut inner) = (1, 2);
-        lent.lend(&mut outer, || {
-            lent.lend(&mut inner, || {
-                assert_eq!(lent.with(|value| *value), Some(2))
+        scoped.set(&mut outer, || {
+            scoped.set(&mut inner, || {
+                assert_eq!(scoped.with(|value| *value), Some(2))
             });
-            assert_eq!(lent.with(|value| *value), Some(1));
+            assert_eq!(scoped.with(|value| *value), Some(1));
         });
     }
 
-    /// A panic in a lend, or in a `with`, leaves the value where it was.
+    /// A panic in a `set`, or in a `with`, leaves the value as it was.
     #[test]
     fn restores_after_panics() {
-        let lent = Lent::default();
+        let scoped = Scoped::default();
         let mut value = 1;
         let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
-            lent.lend(&mut value, || panic!("in the lend"))
+            scoped.set(&mut value, || panic!("in the set"))
         }));
         assert!(panicked.is_err());
-        assert_eq!(lent.with(|value: &mut i32| *value), None);
-        lent.lend(&mut value, || {
+        assert_eq!(scoped.with(|value: &mut i32| *value), None);
+        scoped.set(&mut value, || {
             let panicked =
-                panic::catch_unwind(AssertUnwindSafe(|| lent.with(|_| panic!("in the with"))));
+                panic::catch_unwind(AssertUnwindSafe(|| scoped.with(|_| panic!("in the with"))));
             assert!(panicked.is_err());
-            assert_eq!(lent.with(|value| *value), Some(1));
+            assert_eq!(scoped.with(|value| *value), Some(1));
         });
     }
 }

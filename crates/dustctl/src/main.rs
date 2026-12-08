@@ -31,14 +31,14 @@ const SOCKET_ENV: &str = "DUST_CONSOLE_SOCKET";
 /// and dustctl then exits with 1. The messages the game logs while
 /// dustctl is connected go to standard error as they arrive; the game's own
 /// standard error has the ones before. At a terminal, without a line,
-/// dustctl reads lines at a prompt, and shows the messages among the answers.
+/// dustctl reads lines at a prompt, and shows the messages among the responses.
 #[derive(Parser)]
 #[command(name = "dustctl")]
 struct Args {
     /// The socket the game's console listens on
     #[arg(long, env = SOCKET_ENV, value_name = "PATH")]
     socket: PathBuf,
-    /// How long to wait for each answer, in seconds
+    /// How long to wait for each response, in seconds
     #[arg(long, default_value_t = 30, value_name = "SECONDS")]
     timeout: u64,
     /// The console line, as typed at its prompt: JavaScript, such as
@@ -92,11 +92,11 @@ fn run(args: &Args, path: &Path) -> Result<bool, String> {
     // goes over the prompt, and shows it again below.
     let prompting = Arc::new(AtomicBool::new(false));
 
-    // Reads what the game sends: the answers, for `Console::run`, and the log
-    // messages, which it prints: at the prompt, among the answers, and
+    // Reads what the game sends: the responses, for `Console::run`, and the log
+    // messages, which it prints: at the prompt, among the responses, and
     // otherwise to standard error, which keeps standard output for the
     // lines' values.
-    let (answer_sender, answers) = mpsc::channel();
+    let (response_sender, responses) = mpsc::channel();
     let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
     let reading_prompt = prompting.clone();
     std::thread::spawn(move || {
@@ -114,7 +114,7 @@ fn run(args: &Args, path: &Path) -> Result<bool, String> {
                 }
                 frame => {
                     let failed = frame.is_err();
-                    if answer_sender.send(frame).is_err() || failed {
+                    if response_sender.send(frame).is_err() || failed {
                         return;
                     }
                 }
@@ -124,7 +124,7 @@ fn run(args: &Args, path: &Path) -> Result<bool, String> {
 
     let mut console = Console {
         writer: &stream,
-        answers,
+        responses,
         timeout: args.timeout,
     };
     if !args.command.is_empty() {
@@ -186,9 +186,9 @@ fn read_frame(reader: &mut impl BufRead) -> Result<(String, String), String> {
 /// A connection to the game's console.
 struct Console<'a> {
     writer: &'a UnixStream,
-    /// The answers to the lines sent, from the thread reading, or why it
+    /// The responses to the lines sent, from the thread reading, or why it
     /// stopped.
-    answers: Receiver<Result<(String, String), String>>,
+    responses: Receiver<Result<(String, String), String>>,
     timeout: u64,
 }
 
@@ -203,11 +203,14 @@ impl Console<'_> {
         writeln!(self.writer, "{line}")
             .and_then(|()| self.writer.flush())
             .map_err(|error| error.to_string())?;
-        let (status, output) = match self.answers.recv_timeout(Duration::from_secs(self.timeout)) {
-            Ok(answer) => answer?,
+        let (status, output) = match self
+            .responses
+            .recv_timeout(Duration::from_secs(self.timeout))
+        {
+            Ok(response) => response?,
             Err(RecvTimeoutError::Timeout) => {
                 return Err(format!(
-                    "the game didn't answer in {} s; it runs no frames while its window is \
+                    "the game didn't respond in {} s; it runs no frames while its window is \
                      hidden or the screen is locked, and --timeout waits longer",
                     self.timeout
                 ));
@@ -228,7 +231,7 @@ impl Console<'_> {
                 eprintln!("{output}");
                 Ok(false)
             }
-            _ => Err(format!("the game answered {status:?}")),
+            _ => Err(format!("the game responded {status:?}")),
         }
     }
 }

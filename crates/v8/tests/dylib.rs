@@ -2,7 +2,7 @@
 
 use dust_v8::Runtime;
 
-/// A function of dust_v8's reaches V8 inside the dylib.
+/// A function of dust_v8's calls V8 inside the dylib.
 #[test]
 fn reports_the_engine_version() {
     let version = Runtime::version();

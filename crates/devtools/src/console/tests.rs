@@ -9,7 +9,7 @@ use super::*;
 /// through messages up to `max_level`, and returns what the layer sent.
 fn capture_at(max_level: LevelFilter, f: impl FnOnce()) -> Vec<ConsoleMessage> {
     let (layer, log) = console_layer();
-    // Messages reach only the receivers active when they're logged.
+    // Messages go only to the receivers active when they're logged.
     let mut messages = log.messages.activate_cloned();
     subscriber::with_default(Registry::default().with(layer).with(max_level), f);
     std::iter::from_fn(|| messages.try_recv().ok()).collect()

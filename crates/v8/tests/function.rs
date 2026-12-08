@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use dust_v8::{HostObject, Key, Runtime, Scope, Thrown, Value};
+use dust_v8::{Exception, HostObject, Key, Runtime, Scope, Value};
 
 /// Counts its drops: a closure that holds one counts the closure's.
 struct Guard(Rc<Cell<usize>>);
@@ -29,7 +29,7 @@ impl HostObject for Functions {
         &self,
         cx: &mut Scope<'s, '_>,
         key: Key<'_>,
-    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+    ) -> Result<Option<Value<'s>>, Exception<'s>> {
         Ok(Some(match key {
             Key::Name("double") => cx.function(|cx, args| {
                 let number = args
@@ -91,7 +91,7 @@ fn calls_with_arguments() {
     assert_eq!(eval("[1, 2].map(n => fns.double(n)).join()"), "2,4");
 }
 
-/// What a function throws reaches the script, as does a panic, as an
+/// What a function throws is thrown to the script, as is a panic, as an
 /// `Error`; a function isn't a constructor.
 #[test]
 fn throws_to_scripts() {

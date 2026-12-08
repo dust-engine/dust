@@ -1,36 +1,37 @@
-//! Host objects: JavaScript objects whose properties are Rust's; and
-//! JavaScript functions made of Rust closures.
+//! Host objects: JavaScript objects whose properties are implemented in Rust;
+//! and JavaScript functions made from Rust closures.
 //!
 //! Each type of host object has a class of its own, made with its first
 //! object from the members the type declares ([`HostObject::members`]):
-//! accessors and methods, which V8 calls without asking the object, and
-//! interceptors, which have V8 ask the type's [`HostObject`] methods for the
-//! other properties. A class can also be made at runtime, from members known
-//! only then ([`Scope::class`]).
+//! accessors and methods, which V8 calls without going through the object's
+//! interceptors; and interceptors, through which V8 calls the type's
+//! [`HostObject`] methods for the other properties. A class can also be made
+//! at runtime, from members known only then ([`Scope::class`]).
 //!
-//! V8 calls generic functions here, for the type: the interceptors, and each
-//! member's callback, generic over its closure's type. Being generic, they're
-//! compiled where the type is, so they reach V8 only through functions
-//! compiled here: a `Frame` opens and closes the callback's scope, and the
-//! functions beside them read V8's arguments and return to it.
+//! V8 calls generic functions here, monomorphized for the type: the
+//! interceptors, and each member's callbacks, generic over its closure's type.
+//! Being generic, they're compiled in the crate that uses the type, so they
+//! call V8 only through functions compiled here: a [`CallbackScope`] opens and
+//! closes the callback's scope, and the functions beside it read V8's
+//! arguments and set its return values.
 //!
-//! A typed member, which takes and returns Rust numbers and booleans, also
-//! has a fast callback, which V8 calls straight from optimized code, as a
-//! fast API call: with the member's arguments as they are, and the object
-//! it's called on, which the member's signature has V8 check is an object of
-//! its class. Its slow callback runs the same closure for the code V8 hasn't
-//! optimized.
+//! A member whose arguments and result are primitives (booleans and numbers)
+//! also has a fast callback, which V8 calls directly from optimized code, as a
+//! fast API call: with the arguments unconverted, and the receiver, which the
+//! member's signature has V8 check is an object of the member's class. Its
+//! slow callback runs the same closure from code V8 hasn't optimized.
 //!
-//! A function made of a closure works as a member does, with one callback,
-//! generic over the closure's type, for each type of closure.
+//! A function made from a closure works as a member does, with one callback,
+//! generic over the closure's type.
 //!
-//! A host object's Rust value lives in a [`HostCell`], an object in V8's C++
-//! heap (cppgc) that the JavaScript object wraps (`v8::Object::wrap`): the
-//! garbage collector keeps the cell while it keeps the object, and drops it,
-//! and so the value, when it sweeps them. A function's or a member's closure
-//! lives in a cell the same way, which an object made for it wraps, as the
-//! function's data; but for a member's closure that's empty, which its
-//! callbacks make up.
+//! A host object's Rust value lives in a [`Wrappable`]: a garbage-collected
+//! object in V8's C++ heap (cppgc), which the JavaScript object, its wrapper,
+//! wraps (`v8::Object::wrap`). The garbage collector keeps the wrappable alive
+//! while the wrapper is alive, and destroys it, and so drops the value, when
+//! it sweeps them. A function's or a member's closure lives in a wrappable
+//! the same way, wrapped by an object made to be the function's data; except
+//! a member's closure that needs no storage ([`needs_no_storage`]), which
+//! isn't stored at all.
 
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -47,38 +48,40 @@ use v8::fast_api::{
     CFunction, CFunctionInfo, CTypeInfo, FastApiCallbackOptions, Int64Representation, Type,
 };
 
-use crate::{Scope, Thrown, Value};
+use crate::{Exception, Scope, Value};
 
-/// The tag the objects here wrap their cells with.
-const CELL_TAG: u16 = 1;
+/// The tag of the pointer to a wrappable in its wrapper.
+const WRAPPABLE_TAG: u16 = 1;
 
 /// The longest property name, in bytes of UTF-8, that an interceptor reads
 /// without allocating.
 const NAME_BUFFER: usize = 128;
 
-/// A JavaScript object whose properties are Rust's.
+/// A JavaScript object whose properties are implemented in Rust.
 ///
 /// Its class has the members the type declares ([`members`](Self::members)),
-/// which V8 calls without asking the object; for the other properties, if the
-/// class asks for them, a script that reads, writes or lists them calls
+/// which V8 calls directly; for the other properties, if the class has
+/// interceptors, a script that reads, writes or lists them calls
 /// [`get`](Self::get), [`set`](Self::set) and [`keys`](Self::keys). Each of
-/// those can leave the request to the object's ordinary properties and its
-/// prototype, as if it weren't a host object, such as for `toString`.
+/// those can decline a property, which V8 then looks up as it would on an
+/// ordinary object: among the object's own properties, then its prototype's,
+/// such as `toString`.
 ///
-/// The object is made with [`Scope::object`], and dropped once scripts can no
-/// longer reach it and the garbage collector frees it, or with its runtime.
-/// The collector frees host objects only in the collections that mark the
-/// whole heap, which V8 runs as the heap grows, and in
-/// [`Runtime::collect_garbage`](crate::Runtime::collect_garbage); and it drops
-/// them as it sweeps, which can be inside any call to this crate that has V8
-/// allocate, so their `Drop` can't count on running at a quiet point.
+/// The object is made with [`Scope::object`], and dropped once it's
+/// unreachable and the garbage collector frees it, or with its runtime. The
+/// collector frees host objects only in major collections, which V8 runs as
+/// the heap grows, and in
+/// [`Runtime::collect_garbage`](crate::Runtime::collect_garbage); and drops
+/// them as it sweeps, which can happen during any call to this crate that
+/// has V8 allocate, so their `Drop` can run while other Rust code is in the
+/// middle of a call.
 ///
-/// The methods and members take `&self`: a script can reach the same object
-/// again while one of them runs, so state that changes lives in a `Cell` or
-/// `RefCell`.
+/// The methods and members take `&self`: a script can call them again on the
+/// same object while one of them runs, so state that changes lives in a
+/// `Cell` or `RefCell`.
 pub trait HostObject: 'static {
     /// Declares the members of the type's class, once per runtime, with its
-    /// first object. The default declares none, and has V8 ask
+    /// first object. The default declares none, and has interceptors call
     /// [`get`](Self::get), [`set`](Self::set) and [`keys`](Self::keys) for
     /// every property ([`Members::named`], [`Members::indexed`]).
     fn members(members: &mut Members<Self>)
@@ -89,33 +92,34 @@ pub trait HostObject: 'static {
         members.indexed();
     }
 
-    /// The value of the property `key`, or `None` to leave it to the object's
-    /// ordinary properties.
+    /// The value of the property `key`, or `None` to decline it, so that V8
+    /// looks it up as on an ordinary object.
     fn get<'s>(
         &self,
         cx: &mut Scope<'s, '_>,
         key: Key<'_>,
-    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+    ) -> Result<Option<Value<'s>>, Exception<'s>> {
         let _ = (cx, key);
         Ok(None)
     }
 
     /// Sets the property `key` to `value`, and returns `true`, or returns
-    /// `false` to set it as an ordinary property of the object.
+    /// `false` to decline it, so that V8 sets it as an ordinary property of
+    /// the object.
     fn set<'s>(
         &self,
         cx: &mut Scope<'s, '_>,
         key: Key<'_>,
         value: Value<'s>,
-    ) -> Result<bool, Thrown<'s>> {
+    ) -> Result<bool, Exception<'s>> {
         let _ = (cx, key, value);
         Ok(false)
     }
 
-    /// The keys of the properties [`get`](Self::get) answers, as
+    /// The keys of the properties [`get`](Self::get) returns, as
     /// `Object.keys` lists them: an index as its decimal digits, such as `"0"`.
     /// One listing may ask for them more than once.
-    fn keys<'s>(&self, cx: &mut Scope<'s, '_>) -> Result<Vec<String>, Thrown<'s>> {
+    fn keys<'s>(&self, cx: &mut Scope<'s, '_>) -> Result<Vec<String>, Exception<'s>> {
         let _ = cx;
         Ok(Vec::new())
     }
@@ -123,29 +127,32 @@ pub trait HostObject: 'static {
 
 /// The key of a property a script reads or writes. A key that's an array
 /// index, such as `"0"` in `object[0]` or `object["0"]`, is an `Index`;
-/// any other string is a `Name`. Properties keyed by symbols are always the
-/// object's ordinary ones.
+/// any other string is a `Name`. Interceptors don't see properties keyed by
+/// symbols: those are always ordinary properties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key<'a> {
     Name(&'a str),
     Index(u32),
 }
 
-/// The members of a class of host objects of the type `T`: accessors, each
-/// object's own properties, which `Object.keys` lists; and methods, on the
-/// class's prototype. V8 calls them only on objects of the class, and throws
-/// a `TypeError` for any other.
+/// The members of a class of host objects of the type `T`: accessors, which
+/// are each object's own properties, so `Object.keys` lists them; and
+/// methods, which are properties of the class's prototype. V8 calls them only
+/// with an object of the class as the receiver, and throws a `TypeError` for
+/// any other.
 ///
-/// A typed member ([`getter`](Self::getter), [`setter`](Self::setter),
-/// [`method`](Self::method)) takes the object and [`Primitive`]s, and returns
-/// what [`Returns`] allows: V8 calls it straight from optimized code, which
-/// makes it many times faster to call than the others. A JavaScript member
-/// ([`js_getter`](Self::js_getter), [`js_setter`](Self::js_setter),
-/// [`js_method`](Self::js_method)) takes the object, a [`Scope`] and
-/// JavaScript [`Value`]s, and can make and return any value, and throw any.
+/// A member declared with [`getter`](Self::getter),
+/// [`setter`](Self::setter) or [`method`](Self::method) takes the object and
+/// [`Primitive`]s, and returns what [`Returns`] allows: V8 calls it directly
+/// from optimized code, as a fast API call, which is many times faster than
+/// a call through its slow callback. One declared with
+/// [`js_getter`](Self::js_getter), [`js_setter`](Self::js_setter) or
+/// [`js_method`](Self::js_method) takes the object, a [`Scope`] and
+/// JavaScript [`Value`]s, and can create and return any value, and throw any;
+/// V8 calls it only through its slow callback.
 ///
-/// A member's closure can capture values, which the class keeps for as long
-/// as its runtime. Either kind of member panicking throws an `Error`.
+/// A member's closure can capture values, which the class keeps alive for as
+/// long as its runtime. A member that panics throws an `Error`.
 pub struct Members<T> {
     list: MemberList,
     _type: PhantomData<fn(&T)>,
@@ -169,8 +176,9 @@ impl<T: 'static> Members<T> {
         self.list.members.push(member);
     }
 
-    /// An accessor named `name` that a script sets by calling `set` with the
-    /// value it assigns. What `set` returns is ignored, as a setter's is.
+    /// An accessor named `name` whose setter calls `set` with the value
+    /// assigned. What `set` returns is ignored, as JavaScript ignores what a
+    /// setter returns.
     pub fn setter<F, A, R>(&mut self, name: &str, set: F)
     where
         F: Fn(&T, A) -> R + 'static,
@@ -182,7 +190,7 @@ impl<T: 'static> Members<T> {
     }
 
     /// A method named `name`: a closure that takes the object and up to six
-    /// [`Primitive`]s, annotated, such as
+    /// [`Primitive`]s, with its parameter types annotated, such as
     /// `|point: &Point, factor: f64| point.scale(factor)`.
     pub fn method<A>(&mut self, name: &str, method: impl Method<T, A>) {
         let member = method.member(name, MemberKind::Method);
@@ -193,14 +201,14 @@ impl<T: 'static> Members<T> {
     /// what it throws.
     pub fn js_getter<F>(&mut self, name: &str, get: F)
     where
-        F: for<'s> Fn(&T, &mut Scope<'s, '_>) -> Result<Value<'s>, Thrown<'s>> + 'static,
+        F: for<'s> Fn(&T, &mut Scope<'s, '_>) -> Result<Value<'s>, Exception<'s>> + 'static,
     {
         unsafe extern "C" fn call<T: 'static, F>(info: *const v8::FunctionCallbackInfo)
         where
-            F: for<'s> Fn(&T, &mut Scope<'s, '_>) -> Result<Value<'s>, Thrown<'s>> + 'static,
+            F: for<'s> Fn(&T, &mut Scope<'s, '_>) -> Result<Value<'s>, Exception<'s>> + 'static,
         {
-            let mut frame = pin!(unsafe { Frame::function(info) });
-            let cx = frame.as_mut().scope();
+            let mut callback = pin!(unsafe { CallbackScope::function(info) });
+            let cx = callback.as_mut().scope();
             // SAFETY: V8 calls it only as the getter of an object of `T`'s
             // class, with `F`'s data.
             let (this, f) = unsafe { (receiver::<T>(cx, info), closure::<F>(|| data(cx, info))) };
@@ -212,18 +220,18 @@ impl<T: 'static> Members<T> {
         self.list.members.push(member);
     }
 
-    /// An accessor named `name` that a script sets by calling `set` with the
-    /// value it assigns, which throws what `set` throws.
+    /// An accessor named `name` whose setter calls `set` with the value
+    /// assigned, and throws what it throws.
     pub fn js_setter<F>(&mut self, name: &str, set: F)
     where
-        F: for<'s> Fn(&T, &mut Scope<'s, '_>, Value<'s>) -> Result<(), Thrown<'s>> + 'static,
+        F: for<'s> Fn(&T, &mut Scope<'s, '_>, Value<'s>) -> Result<(), Exception<'s>> + 'static,
     {
         unsafe extern "C" fn call<T: 'static, F>(info: *const v8::FunctionCallbackInfo)
         where
-            F: for<'s> Fn(&T, &mut Scope<'s, '_>, Value<'s>) -> Result<(), Thrown<'s>> + 'static,
+            F: for<'s> Fn(&T, &mut Scope<'s, '_>, Value<'s>) -> Result<(), Exception<'s>> + 'static,
         {
-            let mut frame = pin!(unsafe { Frame::function(info) });
-            let cx = frame.as_mut().scope();
+            let mut callback = pin!(unsafe { CallbackScope::function(info) });
+            let cx = callback.as_mut().scope();
             // SAFETY: V8 calls it only as the setter of an object of `T`'s
             // class, with `F`'s data, and the value it sets.
             let (this, f, value) = unsafe {
@@ -245,16 +253,16 @@ impl<T: 'static> Members<T> {
     /// called with, and returns what it returns, or throws what it throws.
     pub fn js_method<F>(&mut self, name: &str, method: F)
     where
-        F: for<'s> Fn(&T, &mut Scope<'s, '_>, &[Value<'s>]) -> Result<Value<'s>, Thrown<'s>>
+        F: for<'s> Fn(&T, &mut Scope<'s, '_>, &[Value<'s>]) -> Result<Value<'s>, Exception<'s>>
             + 'static,
     {
         unsafe extern "C" fn call<T: 'static, F>(info: *const v8::FunctionCallbackInfo)
         where
-            F: for<'s> Fn(&T, &mut Scope<'s, '_>, &[Value<'s>]) -> Result<Value<'s>, Thrown<'s>>
+            F: for<'s> Fn(&T, &mut Scope<'s, '_>, &[Value<'s>]) -> Result<Value<'s>, Exception<'s>>
                 + 'static,
         {
-            let mut frame = pin!(unsafe { Frame::function(info) });
-            let cx = frame.as_mut().scope();
+            let mut callback = pin!(unsafe { CallbackScope::function(info) });
+            let cx = callback.as_mut().scope();
             // SAFETY: V8 calls it only as a method of an object of `T`'s
             // class, with `F`'s data.
             let (this, f, args) = unsafe {
@@ -274,52 +282,56 @@ impl<T: 'static> Members<T> {
 }
 
 impl<T: HostObject> Members<T> {
-    /// Has V8 ask the type's [`HostObject`] methods for the properties named
-    /// other than by an array index. V8 then asks them first, for every
-    /// property, and calls no member from optimized code.
+    /// Adds a named property interceptor, which calls the type's
+    /// [`HostObject`] methods for the properties whose keys aren't array
+    /// indices. V8 then calls it first for every such property, members
+    /// included, and calls no member through its fast callback.
     pub fn named(&mut self) {
         self.list.named = true;
     }
 
-    /// Has V8 ask the type's [`HostObject`] methods for the properties named
-    /// by an array index, such as a list's elements, which costs the members
-    /// nothing.
+    /// Adds an indexed property interceptor, which calls the type's
+    /// [`HostObject`] methods for the properties whose keys are array
+    /// indices, such as a list's elements. It doesn't slow down the members.
     pub fn indexed(&mut self) {
         self.list.indexed = true;
     }
 }
 
-/// A typed method of `T`'s objects ([`Members::method`]): a closure that
-/// takes a `&T` and up to six [`Primitive`]s, and returns what [`Returns`]
-/// allows. `A` tells the closures of each signature apart.
+/// A method of `T`'s objects whose arguments and result are primitives
+/// ([`Members::method`]): a closure that takes a `&T` and up to six
+/// [`Primitive`]s, and returns what [`Returns`] allows. `A` distinguishes the
+/// implementations for each signature.
 pub trait Method<T, A>: sealed::Method<T, A> {}
 
 impl<T, A, F: sealed::Method<T, A>> Method<T, A> for F {}
 
-/// A Rust value a typed member takes: a `bool`, `i32`, `u32`, `f32` or
-/// `f64`. A script's argument is converted to it as JavaScript converts a
-/// value to a boolean or a number, which can run the script's code, such as
-/// its `valueOf`; an integer as by `x | 0` and `x >>> 0`.
+/// An argument type of a member with a fast callback: `bool`, `i32`, `u32`,
+/// `f32` or `f64`. A script's argument is converted to it by JavaScript's
+/// `ToBoolean`, `ToInt32` (as `x | 0` does), `ToUint32` (as `x >>> 0` does)
+/// or `ToNumber`, which can run the script's code, such as its `valueOf`.
 pub trait Primitive: sealed::Primitive {}
 
-/// What a typed member returns: a [`Primitive`], or `()`, or either in a
-/// `Result` with an [`Exception`] to throw.
+/// The result type of a member with a fast callback: a [`Primitive`], or
+/// `()`, or either in a `Result` with an [`Error`] to throw.
 pub trait Returns: sealed::Returns {}
 
 impl<R: sealed::Returns> Returns for R {}
 
-/// An exception a typed member throws: an error of one of JavaScript's
-/// kinds, with its message.
+/// An error that a member with a fast callback throws: one of JavaScript's
+/// error types, with its message. Unlike an [`Exception`], it needs no
+/// [`Scope`], which a fast callback doesn't have.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Exception {
+pub enum Error {
     Error(Cow<'static, str>),
     TypeError(Cow<'static, str>),
     RangeError(Cow<'static, str>),
 }
 
-impl Exception {
-    /// The `Error` thrown for Rust code that panicked with `panic`.
-    fn from_panic(panic: Box<dyn Any + Send>) -> Exception {
+impl Error {
+    /// The JavaScript `Error` thrown for Rust code that panicked with
+    /// `panic`.
+    fn from_panic(panic: Box<dyn Any + Send>) -> Error {
         let message = if let Some(message) = panic.downcast_ref::<&str>() {
             format!("panicked: {message}")
         } else if let Some(message) = panic.downcast_ref::<String>() {
@@ -327,31 +339,30 @@ impl Exception {
         } else {
             "panicked".to_owned()
         };
-        Exception::Error(message.into())
+        Error::Error(message.into())
     }
 
-    /// The JavaScript error to throw.
-    fn thrown<'s>(&self, cx: &mut Scope<'s, '_>) -> Thrown<'s> {
+    /// The JavaScript error object to throw.
+    fn to_exception<'s>(&self, cx: &mut Scope<'s, '_>) -> Exception<'s> {
         match self {
-            Exception::Error(message) => cx.error(message),
-            Exception::TypeError(message) => cx.type_error(message),
-            Exception::RangeError(message) => cx.range_error(message),
+            Error::Error(message) => cx.error(message),
+            Error::TypeError(message) => cx.type_error(message),
+            Error::RangeError(message) => cx.range_error(message),
         }
     }
 }
 
 /// The traits behind [`Primitive`], [`Returns`] and [`Method`], which only
-/// this crate implements: they know V8's types.
+/// this crate implements, as their methods use V8's types.
 mod sealed {
     use super::*;
 
-    /// What a typed member gives V8, once it hasn't thrown: a [`Primitive`],
-    /// or `()`.
+    /// A return type of a fast callback: a [`Primitive`], or `()`.
     pub trait Output: Default + Copy + 'static {
-        /// Its type, in a fast call.
+        /// Its type, as V8 describes a fast callback's types.
         const TYPE: CTypeInfo;
 
-        /// Returns it from a slow call.
+        /// Sets it as a slow callback's return value.
         ///
         /// # Safety
         ///
@@ -367,7 +378,7 @@ mod sealed {
 
     pub trait Returns: 'static {
         type Ok: Output;
-        fn into_result(self) -> Result<Self::Ok, Exception>;
+        fn into_result(self) -> Result<Self::Ok, Error>;
     }
 
     pub trait Method<T, A> {
@@ -379,14 +390,14 @@ mod sealed {
     pub struct Member {
         pub(super) name: String,
         pub(super) kind: MemberKind,
-        /// The callback V8 calls but from optimized code.
+        /// The slow callback, which V8 calls from code it hasn't optimized.
         pub(super) call: v8::FunctionCallback,
-        /// The callbacks V8 calls from optimized code, if any.
+        /// The fast callbacks, which V8 calls from optimized code, if any.
         pub(super) fast: &'static [CFunction],
         /// The number of arguments it takes.
         pub(super) length: i32,
-        /// The closure, unless it's made up: its function's data.
-        pub(super) closure: Option<HostCell>,
+        /// The closure, unless it needs no storage: its function's data.
+        pub(super) closure: Option<Wrappable>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -440,21 +451,22 @@ primitive! {
 impl<R: sealed::Output> sealed::Returns for R {
     type Ok = R;
 
-    fn into_result(self) -> Result<R, Exception> {
+    fn into_result(self) -> Result<R, Error> {
         Ok(self)
     }
 }
 
-impl<R: sealed::Output> sealed::Returns for Result<R, Exception> {
+impl<R: sealed::Output> sealed::Returns for Result<R, Error> {
     type Ok = R;
 
-    fn into_result(self) -> Result<R, Exception> {
+    fn into_result(self) -> Result<R, Error> {
         self
     }
 }
 
 /// Implements [`Method`] for the closures that take a `&T` and these
-/// arguments: their fast and slow callbacks, and their fast callback's type.
+/// arguments: their fast and slow callbacks, and the fast callback's type
+/// information.
 macro_rules! method {
     ($($arg:ident: $type:ident),*) => {
         impl<T: 'static, F, R, $($type),*> sealed::Method<T, (R, ($($type,)*))> for F
@@ -473,8 +485,8 @@ macro_rules! method {
                     R: Returns,
                     $($type: Primitive,)*
                 {
-                    let mut frame = pin!(unsafe { Frame::function(info) });
-                    let cx = frame.as_mut().scope();
+                    let mut callback = pin!(unsafe { CallbackScope::function(info) });
+                    let cx = callback.as_mut().scope();
                     #[allow(unused_mut, unused_variables)]
                     let mut indices = 0..;
                     $(
@@ -486,7 +498,7 @@ macro_rules! method {
                     )*
                     let (this, f) =
                         unsafe { (receiver::<T>(cx, info), closure::<F>(|| data(cx, info))) };
-                    unsafe { return_typed(cx, info, || f(this, $($arg),*)) }
+                    unsafe { return_slow(cx, info, || f(this, $($arg),*)) }
                 }
 
                 unsafe extern "C" fn fast<T: 'static, F, R, $($type),*>(
@@ -508,9 +520,9 @@ macro_rules! method {
                     unsafe { return_fast(options, || f(this, $($arg),*)) }
                 }
 
-                /// The fast callback, and its type, which V8 keeps for as
-                /// long as the class: `'static`, as constants' references
-                /// are.
+                /// The fast callback and its type information, which V8
+                /// keeps for as long as the class exists: `'static`, as
+                /// references in constants are.
                 struct Fast<T, F, R, $($type),*>(PhantomData<fn(&T, F, R, $($type),*)>);
 
                 impl<T: 'static, F, R, $($type),*> Fast<T, F, R, $($type),*>
@@ -550,33 +562,34 @@ method!(a0: A0, a1: A1, a2: A2, a3: A3);
 method!(a0: A0, a1: A1, a2: A2, a3: A3, a4: A4);
 method!(a0: A0, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5);
 
-/// Returns what a typed member's slow callback got to V8: its result, or the
-/// exception it returned, or an `Error` if it panicked.
+/// Sets the return value of a slow callback of a member with a fast callback
+/// to what its closure returns, or throws the error it returns, or a
+/// JavaScript `Error` if it panics.
 ///
 /// # Safety
 ///
 /// `info` must be what V8 passed the call `cx` is for.
-unsafe fn return_typed<R: Returns>(
+unsafe fn return_slow<R: Returns>(
     cx: &mut Scope,
     info: *const v8::FunctionCallbackInfo,
     f: impl FnOnce() -> R,
 ) {
-    let exception = match panic::catch_unwind(AssertUnwindSafe(f)) {
+    let error = match panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(result) => match result.into_result() {
             Ok(value) => {
                 // SAFETY: the caller's.
                 return unsafe { sealed::Output::set_return(value, info) };
             }
-            Err(exception) => exception,
+            Err(error) => error,
         },
-        Err(panic) => Exception::from_panic(panic),
+        Err(panic) => Error::from_panic(panic),
     };
-    throw(cx, &exception);
+    throw(cx, &error);
 }
 
-/// Returns what a typed member's fast callback got to V8: its result, or,
-/// having thrown the exception it returned, or an `Error` if it panicked,
-/// what V8 ignores.
+/// The return value of a fast callback: what its closure returns; or, after
+/// throwing the error it returns, or a JavaScript `Error` if it panics, a
+/// default value, which V8 ignores.
 ///
 /// # Safety
 ///
@@ -585,44 +598,44 @@ unsafe fn return_fast<R: Returns>(
     options: *mut FastApiCallbackOptions,
     f: impl FnOnce() -> R,
 ) -> R::Ok {
-    let exception = match panic::catch_unwind(AssertUnwindSafe(f)) {
+    let error = match panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(result) => match result.into_result() {
             Ok(value) => return value,
-            Err(exception) => exception,
+            Err(error) => error,
         },
-        Err(panic) => Exception::from_panic(panic),
+        Err(panic) => Error::from_panic(panic),
     };
     // SAFETY: the caller's.
-    unsafe { throw_fast(options, &exception) };
+    unsafe { throw_fast(options, &error) };
     R::Ok::default()
 }
 
-/// Throws `exception` for the call `cx` is for.
-fn throw(cx: &mut Scope, exception: &Exception) {
-    let thrown = exception.thrown(cx);
-    cx.0.throw_exception(thrown.0);
+/// Throws `error` from the callback `cx` is the scope of.
+fn throw(cx: &mut Scope, error: &Error) {
+    let exception = error.to_exception(cx);
+    cx.0.throw_exception(exception.0);
 }
 
-/// Throws `exception` for a fast call, which can throw from a scope of its
-/// own.
+/// Throws `error` from a fast callback, which opens a scope of its own to
+/// throw from.
 ///
 /// # Safety
 ///
 /// `options` must be what V8 passed the fast call that's running.
-unsafe fn throw_fast(options: *mut FastApiCallbackOptions, exception: &Exception) {
+unsafe fn throw_fast(options: *mut FastApiCallbackOptions, error: &Error) {
     // SAFETY: the caller's.
     let storage = pin!(unsafe { v8::CallbackScope::new(&*options) });
     let scope = &mut storage.init();
-    throw(Scope::wrap(scope), exception);
+    throw(Scope::wrap(scope), error);
 }
 
-/// The value of the cell of the object a fast call was made on.
+/// The Rust value in the wrappable of a fast call's receiver.
 ///
 /// # Safety
 ///
 /// `options` must be what V8 passed the fast call that's running, of a
-/// member, whose signature has V8 check that `receiver` is an object of its
-/// class, which wraps a cell, and keeps it while the call runs.
+/// member, whose signature has V8 check that `receiver` is an object of the
+/// member's class: a wrapper, which stays alive while the call runs.
 unsafe fn fast_receiver(
     receiver: v8::Local<v8::Object>,
     options: *mut FastApiCallbackOptions,
@@ -630,16 +643,18 @@ unsafe fn fast_receiver(
     // SAFETY: the caller's.
     let isolate = unsafe { (*options).isolate_unchecked_mut() };
     // SAFETY: the caller's.
-    let cell = unsafe { HostCell::unwrapping(isolate, receiver) };
-    cell.expect("a member's receiver wraps a cell").value
+    let wrappable = unsafe { Wrappable::unwrapping(isolate, receiver) };
+    wrappable
+        .expect("a member's receiver wraps a wrappable")
+        .value
 }
 
-/// The value of the cell of a fast call's data.
+/// The Rust value in the wrappable of a fast call's data.
 ///
 /// # Safety
 ///
 /// `options` must be what V8 passed the fast call that's running, of a
-/// member with a data object, which keeps its closure's cell.
+/// member with a data object, which keeps its closure's wrappable alive.
 unsafe fn fast_data(options: *mut FastApiCallbackOptions) -> NonNull<()> {
     // SAFETY: the caller's.
     let options = unsafe { &mut *options };
@@ -647,25 +662,27 @@ unsafe fn fast_data(options: *mut FastApiCallbackOptions) -> NonNull<()> {
     // SAFETY: the caller's.
     let isolate = unsafe { options.isolate_unchecked_mut() };
     // SAFETY: the caller's: the data, an API wrapper, lives with the member.
-    let cell = unsafe { HostCell::unwrapping(isolate, data) };
-    cell.expect("a member's data wraps a cell").value
+    let wrappable = unsafe { Wrappable::unwrapping(isolate, data) };
+    wrappable.expect("a member's data wraps a wrappable").value
 }
 
-/// Whether a member's closure of the type `F` is made up by its callbacks
-/// rather than kept in a cell: a closure that captures nothing.
-const fn made_up<F>() -> bool {
+/// Whether a member's closure of the type `F` needs no storage: it captures
+/// nothing (zero-sized) and has nothing to drop. Such a closure isn't stored:
+/// its callbacks make a `&F` from a dangling pointer, which is valid because
+/// `F` is zero-sized, instead of reading it from a wrappable.
+const fn needs_no_storage<F>() -> bool {
     mem::size_of::<F>() == 0 && !mem::needs_drop::<F>()
 }
 
-/// A member's closure, made up if it captures nothing ([`made_up`]), or else
-/// in the cell `data` gives.
+/// A member's closure: made from a dangling pointer if it needs no storage
+/// ([`needs_no_storage`]), or else read from the wrappable `data` gives.
 ///
 /// # Safety
 ///
-/// `data` must give the value of a cell of an `F`, if it's called, which
+/// `data` must give the value of a wrappable of an `F`, if it's called, which
 /// lives for `'a`.
 unsafe fn closure<'a, F>(data: impl FnOnce() -> NonNull<()>) -> &'a F {
-    if made_up::<F>() {
+    if needs_no_storage::<F>() {
         // SAFETY: an `F` takes no memory, and there are no others.
         unsafe { NonNull::<F>::dangling().as_ref() }
     } else {
@@ -678,9 +695,9 @@ unsafe fn closure<'a, F>(data: impl FnOnce() -> NonNull<()>) -> &'a F {
 #[derive(Default)]
 struct MemberList {
     members: Vec<Member>,
-    /// Whether the interceptors ask for named properties.
+    /// Whether the class has a named property interceptor.
     named: bool,
-    /// Whether the interceptors ask for indexed properties.
+    /// Whether the class has an indexed property interceptor.
     indexed: bool,
 }
 
@@ -693,11 +710,11 @@ impl Member {
         length: i32,
         closure: F,
     ) -> Member {
-        let closure = if made_up::<F>() {
+        let closure = if needs_no_storage::<F>() {
             mem::forget(closure);
             None
         } else {
-            Some(HostCell::new(closure))
+            Some(Wrappable::new(closure))
         };
         Member {
             name: name.to_owned(),
@@ -712,8 +729,8 @@ impl Member {
 
 /// A class of host objects of the type `T`, made at runtime with the members
 /// it was given ([`Scope::class`]), whose objects [`Scope::instance`] makes.
-/// It's for the runtime that made it, while that runtime lasts, but it can be
-/// dropped after it.
+/// It can be used only in the runtime that made it, while that runtime
+/// exists, but it can be dropped after it.
 pub struct Class<T> {
     // Dropped in `Drop`.
     template: ManuallyDrop<v8::Global<v8::FunctionTemplate>>,
@@ -727,8 +744,8 @@ impl<T> Drop for Class<T> {
     }
 }
 
-/// Drops a class's template, here, as `v8::Global`'s `Drop` calls V8. A
-/// handle whose isolate is gone drops as nothing.
+/// Drops a class's template, in this crate, as `v8::Global`'s `Drop` calls
+/// V8. Dropping a handle whose isolate is gone does nothing.
 ///
 /// # Safety
 ///
@@ -739,18 +756,18 @@ unsafe fn drop_class(template: &mut ManuallyDrop<v8::Global<v8::FunctionTemplate
 }
 
 impl<'s> Scope<'s, '_> {
-    /// A host object, made of `object`, of the type's class
-    /// ([`HostObject::members`]).
+    /// A host object of the type's class ([`HostObject::members`]), whose
+    /// Rust value is `object`.
     pub fn object<T: HostObject>(&mut self, object: T) -> Value<'s> {
         let class = template(&mut self.0, HostType::of::<T>());
-        // SAFETY: the cell holds a `T`, the type of the class's members.
-        unsafe { self.instantiate(class, HostCell::new(object)) }
+        // SAFETY: the wrappable holds a `T`, the type of the class's members.
+        unsafe { self.instantiate(class, Wrappable::new(object)) }
     }
 
     /// A class of host objects of the type `T`, named `name`, whose members
     /// `declare` declares, rather than [`HostObject::members`]: for a type
     /// whose objects' members are known only at runtime, such as a reflected
-    /// type's fields. Its interceptors, if it asks for them, ask `T`'s
+    /// type's fields. Its interceptors, if `declare` adds them, call `T`'s
     /// [`HostObject`] methods.
     pub fn class<T: HostObject>(
         &mut self,
@@ -766,7 +783,8 @@ impl<'s> Scope<'s, '_> {
     }
 
     /// A class named `name` of host objects of the type `ty`, with `members`,
-    /// in a handle that its `Class` drops.
+    /// in a handle that its `Class` drops; type-erased, as `class` is generic
+    /// and this calls V8.
     fn class_erased(
         &mut self,
         name: &str,
@@ -777,17 +795,17 @@ impl<'s> Scope<'s, '_> {
         ManuallyDrop::new(v8::Global::new(&self.0, template))
     }
 
-    /// A host object of the class `class`, made of `object`.
+    /// A host object of the class `class`, whose Rust value is `object`.
     ///
     /// Panics if another runtime, or one that's been dropped, made `class`.
     pub fn instance<T: HostObject>(&mut self, class: &Class<T>, object: T) -> Value<'s> {
         let class = self.local_class(&class.template);
-        // SAFETY: the cell holds a `T`, the type of the class's members.
-        unsafe { self.instantiate(class, HostCell::new(object)) }
+        // SAFETY: the wrappable holds a `T`, the type of the class's members.
+        unsafe { self.instantiate(class, Wrappable::new(object)) }
     }
 
-    /// `class`'s template, in the scope: made here, as `v8::Local::new` calls
-    /// V8, which `instance`, being generic, can't.
+    /// A local handle to `class`'s template, made in this crate, as
+    /// `v8::Local::new` calls V8, which `instance`, being generic, can't.
     fn local_class(
         &mut self,
         class: &v8::Global<v8::FunctionTemplate>,
@@ -795,75 +813,82 @@ impl<'s> Scope<'s, '_> {
         v8::Local::new(&self.0, class)
     }
 
-    /// An object of `class`, whose Rust half is `cell`.
+    /// An object of `class`, which wraps `wrappable`.
     ///
     /// # Safety
     ///
-    /// `cell` must hold a value of the type of `class`'s members.
+    /// `wrappable` must hold a value of the type `class`'s members take.
     unsafe fn instantiate(
         &mut self,
         class: v8::Local<v8::FunctionTemplate>,
-        cell: HostCell,
+        wrappable: Wrappable,
     ) -> Value<'s> {
         let scope = &mut self.0;
         let template = class.instance_template(scope);
-        // A class's objects have only accessors, which only need allocating,
-        // as its constructor does, which doesn't fail: V8 crashes when it runs
-        // out of memory.
+        // A class's objects have only accessors, so making one only
+        // allocates, as making its constructor does, which doesn't fail: V8
+        // aborts when it runs out of memory.
         let wrapper = template.new_instance(scope).unwrap();
-        cell.place_inside(scope, wrapper);
+        wrappable.place_inside(scope, wrapper);
         Value(wrapper.into())
     }
 
     /// A JavaScript function that calls `f` with the arguments it's called
     /// with, and returns what `f` returns, or throws what it throws, or an
     /// `Error` if it panics. It isn't a constructor: `new` throws. `f` is
-    /// dropped once scripts can no longer reach the function and the garbage
-    /// collector frees it, as a [`HostObject`] is, or with the runtime.
+    /// dropped once the function is unreachable and the garbage collector
+    /// frees it, as a [`HostObject`] is, or with the runtime.
     ///
     /// `f` is `Fn`: a script can call the function again while it runs, so
     /// state that changes lives in a `Cell` or `RefCell`.
     pub fn function<F>(&mut self, f: F) -> Value<'s>
     where
-        F: for<'a> Fn(&mut Scope<'a, '_>, &[Value<'a>]) -> Result<Value<'a>, Thrown<'a>> + 'static,
+        F: for<'a> Fn(&mut Scope<'a, '_>, &[Value<'a>]) -> Result<Value<'a>, Exception<'a>>
+            + 'static,
     {
-        /// The function's callback. V8 calls it with its own arguments, which,
-        /// as `F`, it reads and answers through a `Frame` and `Scope`.
+        /// The function's callback. V8 calls it with its arguments, which it
+        /// reads, and its return value, which it sets, through a
+        /// [`CallbackScope`] and [`Scope`].
         ///
         /// # Safety
         ///
-        /// V8 calls it only for a function made by `function_erased`, with a
-        /// cell of an `F`.
+        /// V8 calls it only for a function made by `function_erased`, whose
+        /// data wraps a wrappable of an `F`.
         unsafe extern "C" fn call<F>(info: *const v8::FunctionCallbackInfo)
         where
-            F: for<'a> Fn(&mut Scope<'a, '_>, &[Value<'a>]) -> Result<Value<'a>, Thrown<'a>>
+            F: for<'a> Fn(&mut Scope<'a, '_>, &[Value<'a>]) -> Result<Value<'a>, Exception<'a>>
                 + 'static,
         {
-            let mut frame = pin!(unsafe { Frame::function(info) });
-            let cx = frame.as_mut().scope();
-            // SAFETY: the function, which is running, keeps its cell, of an
-            // `F`.
+            let mut callback = pin!(unsafe { CallbackScope::function(info) });
+            let cx = callback.as_mut().scope();
+            // SAFETY: the function, which is running, keeps its data's
+            // wrappable, of an `F`, alive.
             let (f, args) = unsafe { (data(cx, info).cast::<F>().as_ref(), arguments(info)) };
             let result = catch(cx, |cx| f(cx, &args));
             unsafe { return_call(cx, info, result) }
         }
 
-        // SAFETY: the cell holds an `F`, which `call::<F>` reads it as.
-        unsafe { self.function_erased(call::<F>, HostCell::new(f)) }
+        // SAFETY: the wrappable holds an `F`, which `call::<F>` reads it as.
+        unsafe { self.function_erased(call::<F>, Wrappable::new(f)) }
     }
 
-    /// A JavaScript function whose callback is `call`, and whose Rust half
-    /// is `cell`, which an object made for it wraps, as its data: V8 wraps
-    /// only objects, of templates, but a function keeps its data.
+    /// A JavaScript function whose callback is `call`, and whose closure is
+    /// in `wrappable`, which an object made to be its data wraps: V8 wraps
+    /// only objects of templates, not functions, but a function keeps its
+    /// data alive.
     ///
     /// # Safety
     ///
-    /// `cell` must hold what `call` reads it as.
-    unsafe fn function_erased(&mut self, call: v8::FunctionCallback, cell: HostCell) -> Value<'s> {
+    /// `wrappable` must hold what `call` reads it as.
+    unsafe fn function_erased(
+        &mut self,
+        call: v8::FunctionCallback,
+        wrappable: Wrappable,
+    ) -> Value<'s> {
         let scope = &mut self.0;
-        let data = data_object(scope, cell);
-        // A function without a prototype or properties only needs allocating,
-        // which doesn't fail: V8 crashes when it runs out of memory.
+        let data = data_object(scope, wrappable);
+        // Making a function without a prototype or properties only
+        // allocates, which doesn't fail: V8 aborts when it runs out of memory.
         let function = v8::Function::builder_raw(call)
             .data(data.into())
             .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -873,13 +898,17 @@ impl<'s> Scope<'s, '_> {
     }
 }
 
-/// An object that only wraps `cell`, as a function's or a member's data.
-fn data_object<'s>(scope: &mut v8::PinScope<'s, '_>, cell: HostCell) -> v8::Local<'s, v8::Object> {
+/// An object that only wraps `wrappable`, as a function's or a member's data.
+fn data_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    wrappable: Wrappable,
+) -> v8::Local<'s, v8::Object> {
     let templates = scope.get_slot::<HostTemplates>().unwrap();
     let template = match &templates.data {
         Some(template) => v8::Local::new(scope, template),
         None => {
-            // Of a class, as V8 wraps only its objects.
+            // Of a class, as only objects of templates' classes can be
+            // wrappers.
             let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
             let template = class.instance_template(scope);
             let global = v8::Global::new(scope, template);
@@ -887,10 +916,10 @@ fn data_object<'s>(scope: &mut v8::PinScope<'s, '_>, cell: HostCell) -> v8::Loca
             template
         }
     };
-    // A template without properties only needs allocating, which doesn't
-    // fail: V8 crashes when it runs out of memory.
+    // Making an object of a template without properties only allocates,
+    // which doesn't fail: V8 aborts when it runs out of memory.
     let data = template.new_instance(scope).unwrap();
-    cell.place_inside(scope, data);
+    wrappable.place_inside(scope, data);
     data
 }
 
@@ -918,30 +947,34 @@ unsafe fn argument<'s>(info: *const v8::FunctionCallbackInfo, index: i32) -> Val
     Value(args.get(index))
 }
 
-/// The value of the cell of a function's or a member's data.
+/// The Rust value in the wrappable of a function's or a member's data.
 ///
 /// # Safety
 ///
 /// `info` must be what V8 passed the call `cx` is for, of a function or a
-/// member with a data object, which keeps the closure's cell.
+/// member with a data object, which keeps the closure's wrappable alive.
 unsafe fn data(cx: &mut Scope, info: *const v8::FunctionCallbackInfo) -> NonNull<()> {
     // SAFETY: the caller's.
     let args = v8::FunctionCallbackArguments::from_function_callback_info(unsafe { &*info });
     let data = v8::Local::<v8::Object>::try_from(args.data()).unwrap();
-    // SAFETY: the data, an API wrapper, lives with the function or member.
-    let cell = unsafe { HostCell::unwrapping(&mut cx.0, data) };
-    cell.expect("a function's data wraps a cell").value
+    // SAFETY: the data, an API wrapper, lives as long as the function or
+    // member.
+    let wrappable = unsafe { Wrappable::unwrapping(&mut cx.0, data) };
+    wrappable
+        .expect("a function's data wraps a wrappable")
+        .value
 }
 
-/// The object a member was called on, which its signature has V8 check is an
-/// object of the member's class.
+/// The Rust value of the receiver a member was called with, which the
+/// member's signature has V8 check is an object of the member's class.
 ///
 /// # Safety
 ///
 /// `info` must be what V8 passed the call `cx` is for, of a member of a
-/// class of `T`s. The object lives while the call runs.
+/// class of `T`s. The receiver stays alive while the call runs.
 unsafe fn receiver<'a, T>(cx: &mut Scope, info: *const v8::FunctionCallbackInfo) -> &'a T {
-    /// The value of the cell of the object a member was called on.
+    /// The Rust value in the wrappable of the receiver a member was called
+    /// with.
     ///
     /// # Safety
     ///
@@ -949,17 +982,20 @@ unsafe fn receiver<'a, T>(cx: &mut Scope, info: *const v8::FunctionCallbackInfo)
     unsafe fn this(cx: &mut Scope, info: *const v8::FunctionCallbackInfo) -> NonNull<()> {
         // SAFETY: the caller's.
         let args = v8::FunctionCallbackArguments::from_function_callback_info(unsafe { &*info });
-        // SAFETY: the caller's: the object is of the member's class, an API
-        // wrapper with a cell.
-        let cell = unsafe { HostCell::unwrapping(&mut cx.0, args.this()) };
-        cell.expect("a member's receiver wraps a cell").value
+        // SAFETY: the caller's: the receiver is an object of the member's
+        // class, an API wrapper with a wrappable.
+        let wrappable = unsafe { Wrappable::unwrapping(&mut cx.0, args.this()) };
+        wrappable
+            .expect("a member's receiver wraps a wrappable")
+            .value
     }
 
-    // SAFETY: the caller's: the class's objects' cells hold `T`s.
+    // SAFETY: the caller's: the class's objects' wrappables hold `T`s.
     unsafe { this(cx, info).cast::<T>().as_ref() }
 }
 
-/// Returns what a function or a JavaScript member returned to V8.
+/// Sets a function's or a member's return value to what its closure
+/// returned, or throws what it threw.
 ///
 /// # Safety
 ///
@@ -967,7 +1003,7 @@ unsafe fn receiver<'a, T>(cx: &mut Scope, info: *const v8::FunctionCallbackInfo)
 unsafe fn return_call<'s>(
     cx: &mut Scope<'s, '_>,
     info: *const v8::FunctionCallbackInfo,
-    result: Result<Value<'s>, Thrown<'s>>,
+    result: Result<Value<'s>, Exception<'s>>,
 ) {
     match result {
         // SAFETY: the caller's.
@@ -979,11 +1015,11 @@ unsafe fn return_call<'s>(
 }
 
 impl<'s> Value<'s> {
-    /// The value if it's a host object of the type `T`, which it keeps for
-    /// as long as the scope.
+    /// The value if it's a host object of the type `T`, which stays alive
+    /// for as long as the scope.
     pub fn as_host<T: HostObject>(self, cx: &mut Scope<'s, '_>) -> Option<&'s T> {
-        /// The value of `value`'s cell, if it's a host object of the type
-        /// `type_id`, as its cell tells.
+        /// The Rust value in `value`'s wrappable, if it's a host object of the
+        /// type `type_id`, which its wrappable records.
         fn host_value(
             cx: &mut Scope,
             value: v8::Local<v8::Value>,
@@ -993,33 +1029,34 @@ impl<'s> Value<'s> {
             if !object.is_api_wrapper() {
                 return None;
             }
-            // SAFETY: `object` is an API wrapper, and the cell is only read
+            // SAFETY: `object` is an API wrapper, and the wrappable is only read
             // here, while `object` is in the scope.
-            let cell = unsafe { HostCell::unwrapping(&mut cx.0, object) }?;
-            (cell.type_id == type_id).then_some(cell.value)
+            let wrappable = unsafe { Wrappable::unwrapping(&mut cx.0, object) }?;
+            (wrappable.type_id == type_id).then_some(wrappable.value)
         }
 
         let value = host_value(cx, self.0, TypeId::of::<T>())?;
-        // SAFETY: `value` is a `T`, in the cell of the object `self` is, which
-        // the scope keeps.
+        // SAFETY: `value` is a `T`, in the wrappable of the object `self` is,
+        // which the scope keeps alive.
         Some(unsafe { value.cast::<T>().as_ref() })
     }
 }
 
-/// The Rust half of a host object or of a function, in V8's C++ heap: its
-/// value, boxed, which it drops when the garbage collector sweeps it.
+/// The C++ object a host object or a function's data wraps, as V8 calls it: a
+/// garbage-collected object in V8's C++ heap (cppgc), which holds the Rust
+/// value, boxed, and drops it when the garbage collector sweeps it.
 ///
-/// It holds nothing the garbage collector traces: a value can't hold
+/// It holds no pointers the garbage collector traces: a Rust value can't hold
 /// JavaScript values, as none of V8's types are in this crate's API.
 ///
-/// The collector frees cells only in collections that mark the whole heap:
-/// young-generation ones free the JavaScript objects that wrap them, but not
-/// the cells. It sweeps them at the end of a collection, in a task
+/// The collector frees wrappables only in major collections: minor
+/// (young-generation) collections free their wrappers, but not the
+/// wrappables. It sweeps them at the end of a collection, in a task
 /// ([`Runtime::run_tasks`](crate::Runtime::run_tasks)), or when V8
-/// allocates, which can be inside a call to this crate, with other Rust code
-/// running; but always on the runtime's thread, as cppgc defers destructors
-/// to the heap's own thread.
-struct HostCell {
+/// allocates, which can be during a call to this crate, with other Rust code
+/// on the stack; but always on the runtime's thread, as cppgc runs
+/// destructors on the heap's own thread.
+struct Wrappable {
     value: NonNull<()>,
     /// The value's type.
     type_id: TypeId,
@@ -1027,99 +1064,102 @@ struct HostCell {
     drop: unsafe fn(*mut ()),
 }
 
-impl HostCell {
-    fn new<T: 'static>(value: T) -> HostCell {
+impl Wrappable {
+    fn new<T: 'static>(value: T) -> Wrappable {
         /// # Safety
         ///
-        /// `value` must be the box of a `T` a `HostCell` made, which nothing
+        /// `value` must be the box of a `T` a `Wrappable` made, which nothing
         /// uses again.
         unsafe fn drop_box<T>(value: *mut ()) {
             // SAFETY: the caller's.
             mem::drop(unsafe { Box::from_raw(value.cast::<T>()) });
         }
 
-        HostCell {
+        Wrappable {
             value: NonNull::from(Box::leak(Box::new(value))).cast(),
             type_id: TypeId::of::<T>(),
             drop: drop_box::<T>,
         }
     }
 
-    /// Has `wrapper`, made of a template, wrap `self`, which the garbage collector
-    /// keeps for as long as it keeps `wrapper`.
+    /// Has `wrapper`, an object of a template, wrap `self`, which the garbage
+    /// collector then keeps alive for as long as `wrapper`.
     fn place_inside(self, scope: &mut v8::PinScope, wrapper: v8::Local<v8::Object>) {
         // Only objects of templates' classes, which V8 calls API wrappers, can
-        // wrap a cell: V8 would take another object's, but not keep the cell.
+        // wrap a wrappable: V8 would accept another object, but not keep the
+        // wrappable alive.
         debug_assert!(wrapper.is_api_wrapper());
         // V8 gives each isolate a C++ heap of its own.
         let heap = scope.get_cpp_heap().unwrap();
-        // SAFETY: the cell's pointer stays on the stack, where the collector
-        // finds it, until `object` wraps it.
-        let cell = unsafe { v8::cppgc::make_garbage_collected(heap, self) };
-        // SAFETY: only `HostCell`s are wrapped with this tag.
-        unsafe { v8::Object::wrap::<CELL_TAG, HostCell>(scope, wrapper, &cell) };
+        // SAFETY: the wrappable's pointer stays on the stack, which the
+        // collector scans, until `wrapper` wraps it.
+        let wrappable = unsafe { v8::cppgc::make_garbage_collected(heap, self) };
+        // SAFETY: only `Wrappable`s are wrapped with this tag.
+        unsafe { v8::Object::wrap::<WRAPPABLE_TAG, Wrappable>(scope, wrapper, &wrappable) };
     }
 
-    /// The cell `object` wraps, if it's a host object, or a function's data.
+    /// The wrappable `object` wraps, if it's a host object, or a function's or
+    /// a member's data.
     ///
     /// # Safety
     ///
     /// `object` must be an API wrapper (`v8::Object::is_api_wrapper`), as V8
-    /// reads the cell's slot of any object as if it were one. The cell is the
-    /// collector's: `object` must outlive the reference, which keeps it.
+    /// reads the wrappable's slot of any object as if it were one. The
+    /// collector owns the wrappable: `object`, which keeps it alive, must
+    /// outlive the reference.
     unsafe fn unwrapping<'a>(
         isolate: &mut v8::Isolate,
         object: v8::Local<v8::Object>,
     ) -> Option<&'a Self> {
-        // SAFETY: only `HostCell`s are wrapped with this tag.
-        let cell = unsafe { v8::Object::unwrap::<CELL_TAG, HostCell>(isolate, object) }?;
+        // SAFETY: only `Wrappable`s are wrapped with this tag.
+        let wrappable = unsafe { v8::Object::unwrap::<WRAPPABLE_TAG, Wrappable>(isolate, object) }?;
         // SAFETY: the caller's.
-        Some(unsafe { &*(cell.as_ref() as *const HostCell) })
+        Some(unsafe { &*(wrappable.as_ref() as *const Wrappable) })
     }
 }
 
-impl Drop for HostCell {
+impl Drop for Wrappable {
     fn drop(&mut self) {
-        // The value's `Drop` runs under V8's garbage collector, which calls
-        // this from C++, where a panic can't unwind.
+        // The value's `Drop` runs during garbage collection, which calls this
+        // from C++, where a panic can't unwind.
         let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: a cell is dropped once, and nothing reaches its value
-            // after: the object that wrapped it is gone.
+            // SAFETY: a wrappable is dropped once, and nothing uses its value
+            // after: its wrapper is gone.
             unsafe { (self.drop)(self.value.as_ptr()) }
         }));
     }
 }
 
-// SAFETY: a cell holds no pointers the collector traces.
-unsafe impl v8::cppgc::GarbageCollected for HostCell {
+// SAFETY: a wrappable holds no pointers the collector traces.
+unsafe impl v8::cppgc::GarbageCollected for Wrappable {
     fn trace(&self, _: &mut v8::cppgc::Visitor) {}
 
     fn get_name(&self) -> &'static CStr {
-        c"dust_v8::HostCell"
+        c"dust_v8::Wrappable"
     }
 }
 
-/// The scope of a call V8 makes to an interceptor or a function, which a
-/// generic callback opens and closes through this, as it can't call V8
-/// itself.
-struct Frame {
+/// rusty_v8's `v8::CallbackScope` for a call V8 makes to an interceptor or a
+/// function, which a generic callback opens and closes through this, as it
+/// can't call V8 itself.
+struct CallbackScope {
     // Dropped in `Drop`.
     storage: ManuallyDrop<v8::ScopeStorage<v8::CallbackScope<'static>>>,
     /// The scope, once open: a pointer into `storage`, which is pinned.
     scope: Option<v8::PinnedRef<'static, v8::CallbackScope<'static>>>,
 }
 
-impl Frame {
+impl CallbackScope {
     /// # Safety
     ///
     /// `info` must be what V8 passed the interceptor that's running,
-    /// and the frame must be dropped before it returns.
-    unsafe fn interceptor(info: *const v8::PropertyCallbackInfo<()>) -> Frame {
+    /// and the scope must be dropped before it returns.
+    unsafe fn interceptor(info: *const v8::PropertyCallbackInfo<()>) -> CallbackScope {
         // SAFETY: the caller's. The `'static` the scope takes from
         // `info` is the lifetime of its handles, which `scope` shortens
-        // to the frame's.
+        // to the borrow of `self`.
         let storage = unsafe { v8::CallbackScope::new(&*info) };
-        Frame {
+        CallbackScope {
             storage: ManuallyDrop::new(storage),
             scope: None,
         }
@@ -1127,35 +1167,35 @@ impl Frame {
 
     /// # Safety
     ///
-    /// As for [`Frame::interceptor`], for the function that's running.
-    unsafe fn function(info: *const v8::FunctionCallbackInfo) -> Frame {
-        // SAFETY: as in `Frame::interceptor`.
+    /// As for [`CallbackScope::interceptor`], for the function that's running.
+    unsafe fn function(info: *const v8::FunctionCallbackInfo) -> CallbackScope {
+        // SAFETY: as in `CallbackScope::interceptor`.
         let storage = unsafe { v8::CallbackScope::new(&*info) };
-        Frame {
+        CallbackScope {
             storage: ManuallyDrop::new(storage),
             scope: None,
         }
     }
 
     /// The callback's scope, opened the first time.
-    fn scope<'a>(self: Pin<&'a mut Frame>) -> &'a mut Scope<'a, 'a> {
-        // SAFETY: neither field is moved out of the pinned frame.
-        let frame = unsafe { self.get_unchecked_mut() };
-        let scope = frame.scope.get_or_insert_with(|| {
-            // SAFETY: `storage` is pinned with the frame.
-            let storage = unsafe { Pin::new_unchecked(&mut *frame.storage) };
-            // SAFETY: the scope points into the pinned frame, and the
-            // references to it this hands out last no longer than it.
+    fn scope<'a>(self: Pin<&'a mut CallbackScope>) -> &'a mut Scope<'a, 'a> {
+        // SAFETY: neither field is moved out of the pinned scope.
+        let this = unsafe { self.get_unchecked_mut() };
+        let scope = this.scope.get_or_insert_with(|| {
+            // SAFETY: `storage` is pinned with `self`.
+            let storage = unsafe { Pin::new_unchecked(&mut *this.storage) };
+            // SAFETY: the scope points into the pinned `self`, and the
+            // references to it this returns live no longer than it.
             unsafe { mem::transmute(storage.init()) }
         });
         let scope = Scope::wrap(scope);
         // SAFETY: shortens the lifetimes of the scope and its handles
-        // to the frame's borrow.
+        // to the borrow of `self`.
         unsafe { mem::transmute::<&mut Scope<'static, 'static>, &'a mut Scope<'a, 'a>>(scope) }
     }
 }
 
-impl Drop for Frame {
+impl Drop for CallbackScope {
     fn drop(&mut self) {
         self.scope = None;
         // SAFETY: it's not used again.
@@ -1167,21 +1207,22 @@ impl Drop for Frame {
 /// returns, or an `Error` if it panics.
 fn catch<'s, 'i, R>(
     cx: &mut Scope<'s, 'i>,
-    f: impl FnOnce(&mut Scope<'s, 'i>) -> Result<R, Thrown<'s>>,
-) -> Result<R, Thrown<'s>> {
+    f: impl FnOnce(&mut Scope<'s, 'i>) -> Result<R, Exception<'s>>,
+) -> Result<R, Exception<'s>> {
     match panic::catch_unwind(AssertUnwindSafe(|| f(&mut *cx))) {
         Ok(result) => result,
-        Err(panic) => Err(Exception::from_panic(panic).thrown(cx)),
+        Err(panic) => Err(Error::from_panic(panic).to_exception(cx)),
     }
 }
 
 /// A runtime's templates, in a slot of its isolate, where [`Scope::object`]
-/// and [`Scope::function`] reach them, each made the first time.
+/// and [`Scope::function`] find them, each made the first time.
 #[derive(Default)]
 pub(crate) struct HostTemplates {
     /// Host objects' classes, by their types.
     types: HashMap<TypeId, v8::Global<v8::FunctionTemplate>>,
-    /// Functions' and members' data's, objects that only wrap their cells.
+    /// The template of functions' and members' data, objects that only wrap
+    /// their wrappables.
     data: Option<v8::Global<v8::ObjectTemplate>>,
 }
 
@@ -1210,9 +1251,9 @@ fn template<'s>(
 }
 
 /// A class named `name` of host objects of the type `ty`, with `members`:
-/// its accessors on its objects, with one function each for getting and
-/// setting, its methods on its prototype, and `ty`'s interceptors as
-/// `members` asks.
+/// its accessors on its instance template, with one function each for getting
+/// and setting, its methods on its prototype template, and `ty`'s
+/// interceptors if `members` adds them.
 fn class<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &str,
@@ -1221,8 +1262,8 @@ fn class<'s>(
 ) -> v8::Local<'s, v8::FunctionTemplate> {
     let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
     class.set_class_name(v8::String::new(scope, name).unwrap());
-    // Has V8 check, for each call to a member, that it's on an object of the
-    // class, which the callbacks count on.
+    // Has V8 check, for each call to a member, that the receiver is an object
+    // of the class, which the callbacks rely on.
     let signature = v8::Signature::new(scope, class);
     let instance = class.instance_template(scope);
     let prototype = class.prototype_template(scope);
@@ -1232,8 +1273,8 @@ fn class<'s>(
             .signature(signature)
             .length(member.length)
             .constructor_behavior(v8::ConstructorBehavior::Throw);
-        if let Some(cell) = member.closure {
-            builder = builder.data(data_object(scope, cell).into());
+        if let Some(wrappable) = member.closure {
+            builder = builder.data(data_object(scope, wrappable).into());
         }
         let function = if member.fast.is_empty() {
             builder.build(scope)
@@ -1291,9 +1332,9 @@ fn class<'s>(
     class
 }
 
-/// The constructor of the classes here, which a script reaches as a host
-/// object's `constructor`: only Rust makes their objects, as `new` would make
-/// one without its cell.
+/// The constructor of the classes here, which scripts can access as a host
+/// object's `constructor`: it throws, so that only Rust makes their objects,
+/// as `new` would make one without a wrappable.
 fn illegal_constructor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     _: v8::FunctionCallbackArguments<'s>,
@@ -1303,8 +1344,8 @@ fn illegal_constructor<'s>(
     scope.throw_exception(error.0);
 }
 
-/// A type of host object, as this needs it: its interceptors, and the
-/// members it declares.
+/// What this crate needs of a type of host object: its interceptors, and
+/// the members it declares.
 struct HostType {
     type_id: TypeId,
     /// The type's name, as `std::any::type_name` gives it.
@@ -1327,8 +1368,8 @@ impl HostType {
             members.list
         }
 
-        /// The name of a property an interceptor was called for, if it's a
-        /// string, in `buffer` if it fits, as most do, rather than allocated.
+        /// The name of the property an interceptor was called for, if it's a
+        /// string: in `buffer` if it fits, as most do, or else allocated.
         /// Symbols aren't intercepted (`ONLY_INTERCEPT_STRINGS`).
         ///
         /// # Safety
@@ -1345,7 +1386,9 @@ impl HostType {
             Some(key.to_rust_cow_lossy(&mut cx.0, buffer))
         }
 
-        /// Returns what a getter got to V8.
+        /// Sets a getter interceptor's return value to what the getter got,
+        /// or throws what it threw, and tells V8 whether it intercepted the
+        /// property.
         ///
         /// # Safety
         ///
@@ -1353,7 +1396,7 @@ impl HostType {
         unsafe fn return_get<'s>(
             cx: &mut Scope<'s, '_>,
             info: *const v8::PropertyCallbackInfo<v8::Value>,
-            result: Result<Option<Value<'s>>, Thrown<'s>>,
+            result: Result<Option<Value<'s>>, Exception<'s>>,
         ) -> v8::Intercepted {
             match result {
                 Ok(Some(value)) => {
@@ -1369,7 +1412,8 @@ impl HostType {
             }
         }
 
-        /// Returns what a setter did to V8.
+        /// Tells V8 whether a setter interceptor intercepted the property, or
+        /// throws what it threw.
         ///
         /// # Safety
         ///
@@ -1377,7 +1421,7 @@ impl HostType {
         unsafe fn return_set<'s>(
             cx: &mut Scope<'s, '_>,
             info: *const v8::PropertyCallbackInfo<v8::Boolean>,
-            result: Result<bool, Thrown<'s>>,
+            result: Result<bool, Exception<'s>>,
         ) -> v8::Intercepted {
             match result {
                 Ok(true) => {
@@ -1393,8 +1437,8 @@ impl HostType {
             }
         }
 
-        /// Returns the keys an enumerator got to V8: those that are array
-        /// indices if `indices`, else the others.
+        /// Sets an enumerator interceptor's return value to the keys it got:
+        /// those that are array indices if `indices`, else the others.
         ///
         /// # Safety
         ///
@@ -1402,11 +1446,11 @@ impl HostType {
         unsafe fn return_keys<'s>(
             cx: &mut Scope<'s, '_>,
             info: *const v8::PropertyCallbackInfo<v8::Array>,
-            result: Result<Vec<String>, Thrown<'s>>,
+            result: Result<Vec<String>, Exception<'s>>,
             indices: bool,
         ) {
-            /// Whether `key` is an array index, which V8 asks the indexed
-            /// interceptors for, rather than the named ones.
+            /// Whether `key` is an array index, which V8 passes to the
+            /// indexed interceptors, rather than the named ones.
             fn array_index(key: &str) -> Option<u32> {
                 let index: u32 = key.parse().ok()?;
                 (index != u32::MAX && index.to_string() == key).then_some(index)
@@ -1440,13 +1484,13 @@ impl HostType {
         /// # Safety
         ///
         /// `info` must be what V8 passed an interceptor of `T`'s template
-        /// that's running, for `cx`. The object lives while it runs.
+        /// that's running, for `cx`. The object stays alive while it runs.
         unsafe fn object_of<'a, T: HostObject, I>(
             cx: &mut Scope,
             info: *const v8::PropertyCallbackInfo<I>,
         ) -> &'a T {
-            /// The value of the cell of the object an interceptor was called
-            /// for.
+            /// The Rust value in the wrappable of the holder an interceptor was
+            /// called for.
             ///
             /// # Safety
             ///
@@ -1472,19 +1516,19 @@ impl HostType {
                 // the interceptor runs.
                 let holder = unsafe { v8__PropertyCallbackInfo__Holder(info) };
                 // SAFETY: the holder, an API wrapper of a host object
-                // template, lives while the interceptor runs, which `holder`
-                // is for.
-                let cell = unsafe { HostCell::unwrapping(&mut cx.0, holder) };
-                cell.expect("a host object wraps a cell").value
+                // template, stays alive while the interceptor runs, which
+                // `holder` is called from.
+                let wrappable = unsafe { Wrappable::unwrapping(&mut cx.0, holder) };
+                wrappable.expect("a host object wraps a wrappable").value
             }
 
-            // SAFETY: the caller's: `T`'s objects' cells hold `T`s.
+            // SAFETY: the caller's: `T`'s objects' wrappables hold `T`s.
             unsafe { holder(cx, info.cast()).cast::<T>().as_ref() }
         }
 
-        // The interceptors of `T`'s template. V8 calls them with its own
-        // arguments, which, as `T`'s methods, they read and answer through a
-        // `Frame` and `Scope`.
+        // The interceptors of `T`'s template. V8 calls them with its
+        // arguments, which they read, pass to `T`'s methods, and return their
+        // results from, through a `CallbackScope` and `Scope`.
         //
         // SAFETY: V8 calls them only as the interceptors of `T`'s template,
         // which `template` registers them as.
@@ -1492,8 +1536,8 @@ impl HostType {
             key: v8::SealedLocal<v8::Name>,
             info: *const v8::PropertyCallbackInfo<v8::Value>,
         ) -> v8::Intercepted {
-            let mut frame = pin!(unsafe { Frame::interceptor(info.cast()) });
-            let cx = frame.as_mut().scope();
+            let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
+            let cx = callback.as_mut().scope();
             let mut buffer = [MaybeUninit::uninit(); NAME_BUFFER];
             let Some(name) = (unsafe { property_name(cx, key, &mut buffer) }) else {
                 return v8::Intercepted::kNo;
@@ -1507,8 +1551,8 @@ impl HostType {
             index: u32,
             info: *const v8::PropertyCallbackInfo<v8::Value>,
         ) -> v8::Intercepted {
-            let mut frame = pin!(unsafe { Frame::interceptor(info.cast()) });
-            let cx = frame.as_mut().scope();
+            let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
+            let cx = callback.as_mut().scope();
             let object = unsafe { object_of::<T, _>(cx, info) };
             let result = catch(cx, |cx| object.get(cx, Key::Index(index)));
             unsafe { return_get(cx, info, result) }
@@ -1519,8 +1563,8 @@ impl HostType {
             value: v8::SealedLocal<v8::Value>,
             info: *const v8::PropertyCallbackInfo<v8::Boolean>,
         ) -> v8::Intercepted {
-            let mut frame = pin!(unsafe { Frame::interceptor(info.cast()) });
-            let cx = frame.as_mut().scope();
+            let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
+            let cx = callback.as_mut().scope();
             let mut buffer = [MaybeUninit::uninit(); NAME_BUFFER];
             let Some(name) = (unsafe { property_name(cx, key, &mut buffer) }) else {
                 return v8::Intercepted::kNo;
@@ -1537,8 +1581,8 @@ impl HostType {
             value: v8::SealedLocal<v8::Value>,
             info: *const v8::PropertyCallbackInfo<v8::Boolean>,
         ) -> v8::Intercepted {
-            let mut frame = pin!(unsafe { Frame::interceptor(info.cast()) });
-            let cx = frame.as_mut().scope();
+            let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
+            let cx = callback.as_mut().scope();
             // SAFETY: V8 passed `value` to this setter.
             let value = Value(unsafe { cx.0.unseal(value) });
             let object = unsafe { object_of::<T, _>(cx, info) };
@@ -1549,8 +1593,8 @@ impl HostType {
         unsafe extern "C" fn named_keys<T: HostObject>(
             info: *const v8::PropertyCallbackInfo<v8::Array>,
         ) {
-            let mut frame = pin!(unsafe { Frame::interceptor(info.cast()) });
-            let cx = frame.as_mut().scope();
+            let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
+            let cx = callback.as_mut().scope();
             let object = unsafe { object_of::<T, _>(cx, info) };
             let result = catch(cx, |cx| object.keys(cx));
             unsafe { return_keys(cx, info, result, false) }
@@ -1559,8 +1603,8 @@ impl HostType {
         unsafe extern "C" fn indexed_keys<T: HostObject>(
             info: *const v8::PropertyCallbackInfo<v8::Array>,
         ) {
-            let mut frame = pin!(unsafe { Frame::interceptor(info.cast()) });
-            let cx = frame.as_mut().scope();
+            let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
+            let cx = callback.as_mut().scope();
             let object = unsafe { object_of::<T, _>(cx, info) };
             let result = catch(cx, |cx| object.keys(cx));
             unsafe { return_keys(cx, info, result, true) }

@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, ThreadId};
 
-use dust_v8::{HostObject, Key, Runtime, Scope, Thrown, Value};
+use dust_v8::{Exception, HostObject, Key, Runtime, Scope, Value};
 
-/// Answers some properties, and leaves the others to the object.
+/// Returns some properties, and declines the others.
 struct Answers;
 
 impl HostObject for Answers {
@@ -18,7 +18,7 @@ impl HostObject for Answers {
         &self,
         cx: &mut Scope<'s, '_>,
         key: Key<'_>,
-    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+    ) -> Result<Option<Value<'s>>, Exception<'s>> {
         Ok(Some(match key {
             Key::Name("answer") => cx.number(42.0),
             Key::Name("greeting") => cx.string("héllo")?,
@@ -30,7 +30,7 @@ impl HostObject for Answers {
         }))
     }
 
-    fn keys<'s>(&self, _: &mut Scope<'s, '_>) -> Result<Vec<String>, Thrown<'s>> {
+    fn keys<'s>(&self, _: &mut Scope<'s, '_>) -> Result<Vec<String>, Exception<'s>> {
         Ok(["0", "1", "2", "answer", "greeting"]
             .map(String::from)
             .into())
@@ -65,7 +65,7 @@ impl HostObject for Store {
         &self,
         cx: &mut Scope<'s, '_>,
         key: Key<'_>,
-    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+    ) -> Result<Option<Value<'s>>, Exception<'s>> {
         let Some(stored) = self.0.borrow().get(&key_text(key)).cloned() else {
             return Ok(None);
         };
@@ -84,7 +84,7 @@ impl HostObject for Store {
         cx: &mut Scope<'s, '_>,
         key: Key<'_>,
         value: Value<'s>,
-    ) -> Result<bool, Thrown<'s>> {
+    ) -> Result<bool, Exception<'s>> {
         if let Key::Name(name) = key
             && name.starts_with('_')
         {
@@ -110,7 +110,7 @@ impl HostObject for Store {
         Ok(true)
     }
 
-    fn keys<'s>(&self, _: &mut Scope<'s, '_>) -> Result<Vec<String>, Thrown<'s>> {
+    fn keys<'s>(&self, _: &mut Scope<'s, '_>) -> Result<Vec<String>, Exception<'s>> {
         Ok(self.0.borrow().keys().cloned().collect())
     }
 }
@@ -127,7 +127,7 @@ impl HostObject for Maker {
         &self,
         cx: &mut Scope<'s, '_>,
         key: Key<'_>,
-    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+    ) -> Result<Option<Value<'s>>, Exception<'s>> {
         if key != Key::Name("child") {
             return Ok(None);
         }
@@ -146,8 +146,8 @@ impl Drop for Maker {
     }
 }
 
-/// A script reads a host object's properties; those it doesn't answer are
-/// the object's own, and its prototype's.
+/// A script reads a host object's properties; those it declines are looked
+/// up among the object's own properties, then its prototype's.
 #[test]
 fn gets_properties() {
     let mut runtime = Runtime::new();
@@ -170,8 +170,8 @@ fn gets_properties() {
     assert_eq!(eval("host[Symbol.iterator]"), "undefined");
 }
 
-/// What a script sets on a host object reaches it as Rust values, and those
-/// it doesn't take become the object's own properties.
+/// What a script sets on a host object is passed to it as Rust values, and
+/// the properties it declines become the object's own.
 #[test]
 fn sets_properties() {
     let mut runtime = Runtime::new();
@@ -212,8 +212,8 @@ fn sets_properties() {
     );
 }
 
-/// Names of any length reach a host object whole, ASCII or not, those longer
-/// than the buffer an interceptor reads them into too.
+/// A host object gets property names of any length whole, ASCII or not,
+/// including those longer than the buffer an interceptor reads them into.
 #[test]
 fn reads_names_of_any_length() {
     let mut runtime = Runtime::new();
@@ -281,7 +281,7 @@ fn lists_keys() {
     );
 }
 
-/// What a host object throws reaches the script, as does a panic, as an
+/// What a host object throws is thrown to the script, as is a panic, as an
 /// `Error`; the runtime is still usable after either.
 #[test]
 fn throws_to_scripts() {
@@ -495,7 +495,7 @@ impl HostObject for Spawner {
         &self,
         cx: &mut Scope<'s, '_>,
         key: Key<'_>,
-    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+    ) -> Result<Option<Value<'s>>, Exception<'s>> {
         if key != Key::Name("child") {
             return Ok(None);
         }
@@ -520,8 +520,8 @@ impl Drop for Spawned {
 }
 
 /// The host objects V8's own collections free are dropped too, not only
-/// `collect_garbage`'s: by the collections that mark the whole heap, which
-/// V8 runs as the heap grows, on the runtime's thread.
+/// `collect_garbage`'s: by major collections, which V8 runs as the heap
+/// grows, on the runtime's thread.
 #[test]
 fn drops_freed_objects_in_full_collections() {
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -543,8 +543,8 @@ fn drops_freed_objects_in_full_collections() {
             cx.eval("for (let i = 0; i < 1000; i++) spawner.child; 0")
         })
         .unwrap();
-    // Arrays a script keeps grow the old generation enough to have V8 mark
-    // the whole heap, more than once.
+    // Arrays a script keeps grow the old generation enough to have V8 run
+    // major collections, more than once.
     runtime
         .enter(&context, |cx| {
             cx.eval("var kept = []; for (let i = 0; i < 400; i++) kept.push(new Array(100000).fill(i)); 0")

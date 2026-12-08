@@ -1,10 +1,10 @@
 //! Rust reading the objects and arrays scripts pass it, here, outside the
 //! dust_v8 dylib.
 
-use dust_v8::{Context, HostObject, Key, Runtime, Scope, Thrown, Value};
+use dust_v8::{Context, Exception, HostObject, Key, Runtime, Scope, Value};
 
 /// `value`, as Rust reads it: arrays and objects field by field.
-fn describe<'s>(cx: &mut Scope<'s, '_>, value: Value<'s>) -> Result<String, Thrown<'s>> {
+fn describe<'s>(cx: &mut Scope<'s, '_>, value: Value<'s>) -> Result<String, Exception<'s>> {
     if let Some(array) = value.as_array() {
         let mut items = Vec::new();
         for index in 0..array.len() {
@@ -41,7 +41,7 @@ fn argument<'s>(cx: &mut Scope<'s, '_>, args: &[Value<'s>], index: usize) -> Val
     args.get(index).copied().unwrap_or_else(|| cx.undefined())
 }
 
-/// Answers `answer`, which it lists.
+/// Returns `answer`, which it lists.
 struct Answers;
 
 impl HostObject for Answers {
@@ -49,11 +49,11 @@ impl HostObject for Answers {
         &self,
         cx: &mut Scope<'s, '_>,
         key: Key<'_>,
-    ) -> Result<Option<Value<'s>>, Thrown<'s>> {
+    ) -> Result<Option<Value<'s>>, Exception<'s>> {
         Ok((key == Key::Name("answer")).then(|| cx.number(42.0)))
     }
 
-    fn keys<'s>(&self, _: &mut Scope<'s, '_>) -> Result<Vec<String>, Thrown<'s>> {
+    fn keys<'s>(&self, _: &mut Scope<'s, '_>) -> Result<Vec<String>, Exception<'s>> {
         Ok(vec!["answer".to_owned()])
     }
 }
@@ -172,8 +172,8 @@ fn tells_objects_from_others() {
     assert_eq!(eval("kind(null)"), "other");
 }
 
-/// Reading runs getters and proxies' traps, and what they throw reaches
-/// Rust, which can throw it on to the script as it was, or ignore it.
+/// Reading runs getters and proxies' traps, and what they throw is returned
+/// to Rust, which can throw it on to the script as it was, or ignore it.
 #[test]
 fn runs_the_scripts_code() {
     let (mut runtime, context) = runtime();
