@@ -71,7 +71,7 @@ fn calls_with_arguments() {
             cx.set_global("fns", fns)
         })
         .unwrap();
-    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
     assert_eq!(eval("fns.double(21)"), "42");
     assert_eq!(eval("fns.count()"), "0");
     assert_eq!(eval("fns.count(1, 'a', null)"), "3");
@@ -92,7 +92,7 @@ fn throws_to_scripts() {
             cx.set_global("fns", fns)
         })
         .unwrap();
-    let mut eval = |source| runtime.eval(&context, source);
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source));
     assert_eq!(
         eval("fns.double('x')").unwrap_err(),
         "TypeError: not a number"
@@ -124,10 +124,9 @@ fn keeps_state() {
         })
         .unwrap();
     runtime
-        .eval(
-            &context,
-            "const tick = fns.tick; tick(); tick(); fns.tick()",
-        )
+        .enter(&context, |cx| {
+            cx.eval("const tick = fns.tick; tick(); tick(); fns.tick()")
+        })
         .unwrap();
     assert_eq!(ticks.get(), 3);
 }
@@ -147,10 +146,9 @@ fn drops_closures() {
         })
         .unwrap();
     runtime
-        .eval(
-            &context,
-            "for (let i = 0; i < 100; i++) fns.tracked; globalThis.kept = fns.tracked; 0",
-        )
+        .enter(&context, |cx| {
+            cx.eval("for (let i = 0; i < 100; i++) fns.tracked; globalThis.kept = fns.tracked; 0")
+        })
         .unwrap();
     assert_eq!(dropped.get(), 0);
     runtime.collect_garbage();
@@ -187,7 +185,7 @@ fn sets_global_functions() {
             cx.set_global("define", define)
         })
         .unwrap();
-    let mut eval = |source| runtime.eval(&context, source);
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source));
     assert_eq!(eval("tick(); tick(); typeof tick").unwrap(), "function");
     assert_eq!(ticks.get(), 2);
     assert_eq!(eval("define('defined', 7); defined").unwrap(), "7");

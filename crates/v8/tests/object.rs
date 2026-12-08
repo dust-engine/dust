@@ -125,7 +125,7 @@ fn runtime() -> (Runtime, Context) {
 #[test]
 fn reads_objects_and_arrays() {
     let (mut runtime, context) = runtime();
-    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
     assert_eq!(
         eval("describe({ a: 1, b: [true, null, 'x'], c: { d: undefined } })"),
         r#"{a: 1, b: [true, null, "x"], c: {d: undefined}}"#
@@ -145,7 +145,7 @@ fn reads_objects_and_arrays() {
 #[test]
 fn lists_keys() {
     let (mut runtime, context) = runtime();
-    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
     assert_eq!(
         eval("describe({ b: 1, 1: 2, a: 3, 0: 4 })"),
         "{0: 4, 1: 2, b: 1, a: 3}"
@@ -162,7 +162,7 @@ fn lists_keys() {
 #[test]
 fn tells_objects_from_others() {
     let (mut runtime, context) = runtime();
-    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
     assert_eq!(eval("kind([])"), "array");
     assert_eq!(eval("kind({})"), "object");
     assert_eq!(eval("kind(kind)"), "object");
@@ -177,7 +177,7 @@ fn tells_objects_from_others() {
 #[test]
 fn runs_the_scripts_code() {
     let (mut runtime, context) = runtime();
-    let mut eval = |source| runtime.eval(&context, source);
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source));
     assert_eq!(
         eval("describe({ get a() { return 42 } })").unwrap(),
         "{a: 42}"
@@ -216,7 +216,7 @@ fn runs_the_scripts_code() {
 #[test]
 fn reads_host_objects() {
     let (mut runtime, context) = runtime();
-    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
     assert_eq!(eval("get(host, 'answer')"), "42");
     assert_eq!(eval("describe(host)"), "{answer: 42}");
 }

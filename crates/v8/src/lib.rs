@@ -101,42 +101,6 @@ impl Runtime {
         f(Scope::wrap(scope));
     }
 
-    /// Runs `source` as a script in `context`, as a console runs a line typed
-    /// at its prompt: what it declares stays in the context for the scripts
-    /// after it, and the promise jobs it queues run before this returns.
-    /// Returns its value as V8 describes it for debugging, which runs none of
-    /// the script's code (such as `#<Object>` for an object), or, if it
-    /// throws, what it threw, described the same way (such as `TypeError:
-    /// nope` for an error).
-    ///
-    /// Panics if another runtime, or one that's been dropped, made `context`.
-    pub fn eval(&mut self, context: &Context, source: &str) -> Result<String, String> {
-        v8::scope!(let scope, &mut *self.isolate);
-        let context = v8::Local::new(scope, &*context.context);
-        let scope = &mut v8::ContextScope::new(scope, context);
-        let result = {
-            v8::tc_scope!(let scope, scope);
-            let text = v8::String::new(scope, source)
-                .and_then(|source| v8::Script::compile(scope, source, None))
-                .and_then(|script| script.run(scope))
-                .and_then(|value| value.to_detail_string(scope));
-            match text {
-                Some(text) => Ok(text.to_rust_string_lossy(scope)),
-                // Nothing is thrown if the script can't start, such as when
-                // it's too long for a V8 string.
-                None => Err(scope
-                    .exception()
-                    .and_then(|exception| exception.to_detail_string(scope))
-                    .map_or_else(
-                        || "the script failed without throwing".to_owned(),
-                        |text| text.to_rust_string_lossy(scope),
-                    )),
-            }
-        };
-        scope.perform_microtask_checkpoint();
-        result
-    }
-
     /// Runs the tasks V8 has queued for the runtime's thread, which it runs
     /// only here. Among them are the finalizers of the weak handles to the
     /// objects an ordinary collection has freed, which drop the host objects
@@ -259,9 +223,7 @@ impl<'s> Object<'s> {
         v8::tc_scope!(let scope, &mut cx.0);
         match self.0.get(scope, key.0) {
             Some(value) => Ok(Value(value)),
-            None => Err(Thrown(
-                scope.exception().unwrap(),
-            )),
+            None => Err(Thrown(scope.exception().unwrap())),
         }
     }
 
@@ -277,9 +239,7 @@ impl<'s> Object<'s> {
             key_conversion: v8::KeyConversionMode::ConvertToString,
         };
         let Some(keys) = self.0.get_own_property_names(scope, args) else {
-            return Err(Thrown(
-                scope.exception().unwrap(),
-            ));
+            return Err(Thrown(scope.exception().unwrap()));
         };
         // A new array of strings, which reading runs no code for.
         Ok((0..keys.length())
@@ -307,9 +267,7 @@ impl<'s> Array<'s> {
         v8::tc_scope!(let scope, &mut cx.0);
         match self.0.get_index(scope, index) {
             Some(value) => Ok(Value(value)),
-            None => Err(Thrown(
-                scope.exception().unwrap(),
-            )),
+            None => Err(Thrown(scope.exception().unwrap())),
         }
     }
 
@@ -380,6 +338,38 @@ impl<'s, 'i> Scope<'s, 'i> {
         let message =
             v8::String::new(&self.0, message).unwrap_or_else(|| v8::String::empty(&self.0));
         Thrown(v8::Exception::range_error(&self.0, message))
+    }
+
+    /// Runs `source` as a script in the scope's context, as a console runs a
+    /// line typed at its prompt: what it declares stays in the context for
+    /// the scripts after it, and the promise jobs it queues run before this
+    /// returns. Returns its value as V8 describes it for debugging, which runs
+    /// none of the script's code (such as `#<Object>` for an object), or, if
+    /// it throws, what it threw, described the same way (such as `TypeError:
+    /// nope` for an error).
+    pub fn eval(&mut self, source: &str) -> Result<String, String> {
+        let scope = &mut self.0;
+        let result = {
+            v8::tc_scope!(let scope, scope);
+            let text = v8::String::new(scope, source)
+                .and_then(|source| v8::Script::compile(scope, source, None))
+                .and_then(|script| script.run(scope))
+                .and_then(|value| value.to_detail_string(scope));
+            match text {
+                Some(text) => Ok(text.to_rust_string_lossy(scope)),
+                // Nothing is thrown if the script can't start, such as when
+                // it's too long for a V8 string.
+                None => Err(scope
+                    .exception()
+                    .and_then(|exception| exception.to_detail_string(scope))
+                    .map_or_else(
+                        || "the script failed without throwing".to_owned(),
+                        |text| text.to_rust_string_lossy(scope),
+                    )),
+            }
+        };
+        scope.perform_microtask_checkpoint();
+        result
     }
 
     /// Puts `value` on the context's globals as `name`, as JavaScript's own

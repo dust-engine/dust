@@ -18,7 +18,7 @@ fn reports_the_engine_version() {
 fn shows_values() {
     let mut runtime = Runtime::new();
     let context = runtime.new_context();
-    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
     assert_eq!(eval("1 + 1"), "2");
     assert_eq!(eval("'a\"b'"), r#"a"b"#);
     assert_eq!(eval("undefined"), "undefined");
@@ -39,10 +39,17 @@ fn keeps_globals_per_context() {
     let mut runtime = Runtime::new();
     let console = runtime.new_context();
     let plugin = runtime.new_context();
-    runtime.eval(&console, "let x = 20; var y = 22").unwrap();
-    assert_eq!(runtime.eval(&console, "x + y").unwrap(), "42");
+    runtime
+        .enter(&console, |cx| cx.eval("let x = 20; var y = 22"))
+        .unwrap();
     assert_eq!(
-        runtime.eval(&plugin, "typeof x + typeof y").unwrap(),
+        runtime.enter(&console, |cx| cx.eval("x + y")).unwrap(),
+        "42"
+    );
+    assert_eq!(
+        runtime
+            .enter(&plugin, |cx| cx.eval("typeof x + typeof y"))
+            .unwrap(),
         "undefinedundefined"
     );
 }
@@ -53,7 +60,7 @@ fn keeps_globals_per_context() {
 fn returns_what_is_thrown() {
     let mut runtime = Runtime::new();
     let context = runtime.new_context();
-    let mut eval = |source| runtime.eval(&context, source);
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source));
     assert_eq!(
         eval("throw new TypeError('nope')").unwrap_err(),
         "TypeError: nope"
@@ -73,12 +80,14 @@ fn runs_promise_jobs() {
     let mut runtime = Runtime::new();
     let context = runtime.new_context();
     runtime
-        .eval(
-            &context,
-            "var done = false; Promise.resolve().then(() => done = true)",
-        )
+        .enter(&context, |cx| {
+            cx.eval("var done = false; Promise.resolve().then(() => done = true)")
+        })
         .unwrap();
-    assert_eq!(runtime.eval(&context, "done").unwrap(), "true");
+    assert_eq!(
+        runtime.enter(&context, |cx| cx.eval("done")).unwrap(),
+        "true"
+    );
 }
 
 /// A context can be dropped after the runtime that made it.
@@ -97,11 +106,11 @@ fn refuses_another_runtimes_context() {
     let mut runtime = Runtime::new();
     let mut other = Runtime::new();
     let context = other.new_context();
-    let _ = runtime.eval(&context, "1");
+    let _ = runtime.enter(&context, |cx| cx.eval("1"));
 }
 
-/// Rust runs in a context with `enter`, which returns what it returns, and
-/// puts values on the context's globals.
+/// Rust runs in a context with `enter`, which returns what it returns, puts
+/// values on the context's globals, and runs scripts there.
 #[test]
 fn enters_contexts() {
     let mut runtime = Runtime::new();
@@ -110,11 +119,22 @@ fn enters_contexts() {
         runtime.enter(&context, |cx| cx.number(1.5).as_number()),
         Some(1.5)
     );
+    assert_eq!(
+        runtime.enter(&context, |cx| cx.eval("var inside = 6 * 7; inside")),
+        Ok("42".to_owned())
+    );
+    assert_eq!(
+        runtime.enter(&context, |cx| cx.eval("inside")).unwrap(),
+        "42"
+    );
     runtime
         .enter(&context, |cx| {
             let answer = cx.number(42.0);
             cx.set_global("answer", answer)
         })
         .unwrap();
-    assert_eq!(runtime.eval(&context, "answer").unwrap(), "42");
+    assert_eq!(
+        runtime.enter(&context, |cx| cx.eval("answer")).unwrap(),
+        "42"
+    );
 }

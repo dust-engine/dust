@@ -108,9 +108,7 @@ impl<'s> Scope<'s, '_> {
         // properties or a prototype template to make, so making an object of
         // it only allocates, which doesn't fail: V8 crashes when it runs out of
         // memory.
-        let wrapper = template
-            .new_instance(scope)
-            .unwrap();
+        let wrapper = template.new_instance(scope).unwrap();
         wrapper.set_aligned_pointer_in_internal_field(0, host.as_ptr().cast(), HOST_TAG);
         // SAFETY: the caller's. Only `wrapper`'s internal field points to
         // `host`.
@@ -245,9 +243,7 @@ impl<'s> Value<'s> {
             type_id: TypeId,
         ) -> Option<NonNull<()>> {
             let scope = &cx.0;
-            let templates = scope
-                .get_slot::<HostTemplates>()
-                .unwrap();
+            let templates = scope.get_slot::<HostTemplates>().unwrap();
             // A type without a template has no objects.
             let class = v8::Local::new(scope, templates.0.get(&type_id)?);
             if !class.has_instance(value) {
@@ -417,9 +413,7 @@ fn template<'s>(
         scope.throw_exception(error.0);
     }
 
-    let templates = scope
-        .get_slot::<HostTemplates>()
-        .unwrap();
+    let templates = scope.get_slot::<HostTemplates>().unwrap();
     if let Some(template) = templates.0.get(&ty.type_id) {
         return v8::Local::new(scope, template);
     }

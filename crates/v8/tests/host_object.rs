@@ -155,7 +155,7 @@ fn gets_properties() {
             cx.set_global("host", host)
         })
         .unwrap();
-    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
     assert_eq!(eval("host.answer"), "42");
     assert_eq!(eval("host['greeting']"), "héllo");
     assert_eq!(eval("host[1] + host['2']"), "6");
@@ -181,7 +181,7 @@ fn sets_properties() {
             cx.set_global("store", store)
         })
         .unwrap();
-    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
     eval(
         "store.u = undefined; store.z = null; store.b = true; store.n = 1.5; \
          store.s = 'é'; store.o = {}; store[0] = 7; store._own = 'mine'",
@@ -227,7 +227,7 @@ fn lists_keys() {
             cx.set_global("store", store)
         })
         .unwrap();
-    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
     assert_eq!(
         eval("JSON.stringify(Object.keys(host))"),
         r#"["0","1","2","answer","greeting"]"#
@@ -262,7 +262,7 @@ fn throws_to_scripts() {
             cx.set_global("store", store)
         })
         .unwrap();
-    let mut eval = |source| runtime.eval(&context, source);
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source));
     assert_eq!(eval("host.bad").unwrap_err(), "TypeError: bad property");
     assert_eq!(
         eval("try { host.bad } catch (error) { error instanceof TypeError }").unwrap(),
@@ -299,17 +299,20 @@ fn drops_unreachable_objects() {
         })
         .unwrap();
     runtime
-        .eval(
-            &context,
-            "for (let i = 0; i < 100; i++) maker.child; \
+        .enter(&context, |cx| {
+            cx.eval(
+                "for (let i = 0; i < 100; i++) maker.child; \
              globalThis.kept = maker.child.child; 0",
-        )
+            )
+        })
         .unwrap();
     assert_eq!(made.get(), 102);
     assert_eq!(dropped.get(), 0);
     runtime.collect_garbage();
     assert_eq!(dropped.get(), 101);
-    runtime.eval(&context, "delete globalThis.kept").unwrap();
+    runtime
+        .enter(&context, |cx| cx.eval("delete globalThis.kept"))
+        .unwrap();
     runtime.collect_garbage();
     assert_eq!(dropped.get(), 102);
     drop(runtime);
@@ -336,13 +339,16 @@ fn keeps_reachable_objects() {
         })
         .unwrap();
     runtime
-        .eval(&context, "var children = [maker.child, maker.child]")
+        .enter(&context, |cx| {
+            cx.eval("var children = [maker.child, maker.child]")
+        })
         .unwrap();
     runtime.collect_garbage();
     assert_eq!(dropped.get(), 0);
     assert_eq!(
         runtime
-            .eval(&context, "children[1].child === children[1].child")
+            .enter(&context, |cx| cx
+                .eval("children[1].child === children[1].child"))
             .unwrap(),
         "false"
     );
@@ -361,15 +367,26 @@ fn sets_globals_per_context() {
             cx.set_global("host", host)
         })
         .unwrap();
-    assert_eq!(runtime.eval(&console, "typeof host").unwrap(), "object");
-    assert_eq!(runtime.eval(&plugin, "typeof host").unwrap(), "undefined");
     assert_eq!(
         runtime
-            .eval(&console, "Object.keys(globalThis).includes('host')")
+            .enter(&console, |cx| cx.eval("typeof host"))
+            .unwrap(),
+        "object"
+    );
+    assert_eq!(
+        runtime.enter(&plugin, |cx| cx.eval("typeof host")).unwrap(),
+        "undefined"
+    );
+    assert_eq!(
+        runtime
+            .enter(&console, |cx| cx
+                .eval("Object.keys(globalThis).includes('host')"))
             .unwrap(),
         "false"
     );
-    runtime.eval(&plugin, "var host = 1").unwrap();
+    runtime
+        .enter(&plugin, |cx| cx.eval("var host = 1"))
+        .unwrap();
     assert_eq!(
         runtime
             .enter(&plugin, |cx| {
@@ -379,14 +396,19 @@ fn sets_globals_per_context() {
             .unwrap_err(),
         "globalThis.host can't be replaced"
     );
-    runtime.eval(&console, "host = 1").unwrap();
+    runtime.enter(&console, |cx| cx.eval("host = 1")).unwrap();
     runtime
         .enter(&console, |cx| {
             let host = cx.object(Answers);
             cx.set_global("host", host)
         })
         .unwrap();
-    assert_eq!(runtime.eval(&console, "host.answer").unwrap(), "42");
+    assert_eq!(
+        runtime
+            .enter(&console, |cx| cx.eval("host.answer"))
+            .unwrap(),
+        "42"
+    );
 }
 
 /// Dropping a runtime drops all its host objects, those scripts could still
@@ -408,10 +430,9 @@ fn drops_objects_with_the_runtime() {
         })
         .unwrap();
     runtime
-        .eval(
-            &context,
-            "for (let i = 0; i < 1000; i++) maker.child; var kept = maker.child",
-        )
+        .enter(&context, |cx| {
+            cx.eval("for (let i = 0; i < 1000; i++) maker.child; var kept = maker.child")
+        })
         .unwrap();
     drop(runtime);
     assert_eq!(made.get(), 1001);
@@ -439,7 +460,9 @@ fn drops_freed_objects_when_running_tasks() {
         .unwrap();
     // Enough to have V8 collect on its own.
     runtime
-        .eval(&context, "for (let i = 0; i < 100000; i++) maker.child; 0")
+        .enter(&context, |cx| {
+            cx.eval("for (let i = 0; i < 100000; i++) maker.child; 0")
+        })
         .unwrap();
     let before = dropped.get();
     runtime.run_tasks();
@@ -494,7 +517,7 @@ fn recognizes_host_objects() {
             cx.set_global("which", which)
         })
         .unwrap();
-    let mut eval = |source| runtime.eval(&context, source).unwrap();
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
     assert_eq!(eval("which(host)"), "answers");
     assert_eq!(eval("which(store)"), "store");
     assert_eq!(eval("which(maker.child)"), "maker");
@@ -518,7 +541,7 @@ fn names_classes() {
             cx.set_global("tag", tag)
         })
         .unwrap();
-    let mut eval = |source| runtime.eval(&context, source);
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source));
     assert_eq!(eval("tag").unwrap(), "#<Tag>");
     assert_eq!(eval("tag.constructor.name").unwrap(), "Tag");
     assert_eq!(
