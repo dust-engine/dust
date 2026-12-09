@@ -1,5 +1,5 @@
-//! Classes of host objects: their members, of both kinds, and classes
-//! made at runtime, here, outside the dust_v8 dylib, which calls them.
+//! Classes of host objects: their members, of both kinds, and their
+//! interceptors.
 
 use std::cell::Cell;
 use std::rc::Rc;

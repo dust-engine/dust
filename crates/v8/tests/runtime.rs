@@ -1,8 +1,8 @@
-//! dust_v8 as other crates use it: through its dylib.
+//! Runtimes and their contexts, in which scripts run.
 
 use dust_v8::Runtime;
 
-/// A function of dust_v8's calls V8 inside the dylib.
+/// The runtime reports V8's version.
 #[test]
 fn reports_the_engine_version() {
     let version = Runtime::version();

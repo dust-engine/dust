@@ -1,6 +1,6 @@
 load("@crates//:defs.bzl", "all_crate_deps", "aliases")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
-load("@rules_rust//rust:defs.bzl", "rust_dylib_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -9,9 +9,8 @@ cargo_toml_env_vars(
     src = "Cargo.toml",
 )
 
-# A Rust dylib holding V8 (see src/lib.rs). It links the standard library dynamically,
-# so a binary that uses it must too, as .bazelrc has every target do.
-rust_dylib_library(
+# V8, which every binary that uses it links statically (see third_party/v8).
+rust_library(
     name = "dust_v8",
     crate_name = "dust_v8",
     crate_root = "src/lib.rs",
@@ -35,8 +34,8 @@ config_setting(
 )
 
 rust_test(
-    name = "dylib_test",
-    srcs = ["tests/dylib.rs"],
+    name = "runtime_test",
+    srcs = ["tests/runtime.rs"],
     edition = "2024",
     deps = [":dust_v8"],
 )

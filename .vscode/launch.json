@@ -11,10 +11,7 @@
         "filter": { "name": "dust", "kind": "bin" }
       },
       "cwd": "${workspaceFolder}",
-      "env": {
-        "BAZEL_BIN": "${workspaceFolder}/bazel-bin",
-        "DYLD_FALLBACK_LIBRARY_PATH": "${env:HOME}/.rustup/toolchains/nightly-2026-08-31-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/lib"
-      }
+      "env": { "BAZEL_BIN": "${workspaceFolder}/bazel-bin" }
     },
     {
       "type": "lldb",
@@ -26,10 +23,7 @@
         "filter": { "name": "dust", "kind": "bin" }
       },
       "cwd": "${workspaceFolder}",
-      "env": {
-        "BAZEL_BIN": "${workspaceFolder}/bazel-bin",
-        "DYLD_FALLBACK_LIBRARY_PATH": "${env:HOME}/.rustup/toolchains/nightly-2026-08-31-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/lib"
-      }
+      "env": { "BAZEL_BIN": "${workspaceFolder}/bazel-bin" }
     }
   ]
 }

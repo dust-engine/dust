@@ -1,5 +1,4 @@
-//! Host objects, implemented here, outside the dust_v8 dylib, which calls
-//! them.
+//! Host objects whose properties their interceptors implement.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;

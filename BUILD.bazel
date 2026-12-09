@@ -1,5 +1,5 @@
 load("@crates//:defs.bzl", "all_crate_deps", "aliases")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_dylib_library", "rust_library")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
 
 package(default_visibility = ["//visibility:public"])
@@ -78,14 +78,21 @@ rust_binary(
     }),
 )
 
-# The game as a Rust dylib, for the macOS app bundle (//apple:Dust)
-rust_dylib_library(
+# The game as a C-compatible dylib, for the macOS app bundle (//apple:Dust). rustc links it,
+# with the frameworks and other native libraries its crates ask for.
+rust_shared_library(
     name = "dust_entry",
     crate_name = "dust_entry",
     crate_root = "src/entry.rs",
     srcs = ["src/entry.rs"],
     edition = "2024",
     deps = [":dust_lib"],
+    # rules_rust gives Rust dylibs, but not cdylibs, an install name the bundle's executable
+    # can find in `Contents/Frameworks` by its rpath, rather than their path in bazel-out.
+    rustc_flags = select({
+        "@platforms//os:macos": ["-Clink-arg=-Wl,-install_name,@rpath/libdust_entry.dylib"],
+        "//conditions:default": [],
+    }),
     data = [":runtime_assets"],
     aspect_hints = ["@build_bazel_rules_apple//apple:use_runfiles"],
 )

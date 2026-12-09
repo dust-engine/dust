@@ -1,12 +1,3 @@
-[build]
-# Link Rust's standard library dynamically. dust_v8 is a Rust dylib, and a binary
-# that links one must share its standard library. Cargo would only do this for the
-# binaries that depend on dust_v8, not for dust_v8's own tests. The shared standard
-# library unwinds panics, so no profile can set `panic = "abort"`. `cargo run` and
-# `cargo test` find the standard library in the toolchain; VS Code's launch
-# configurations point the loader at it (.vscode/launch.json).
-rustflags = ["-C", "prefer-dynamic"]
-
 [env]
 BAZEL_BIN = { value = "bazel-bin", relative = true }
 REPOSITORY_NAME = ""

@@ -2,22 +2,8 @@
 //! takes and returns Rust types, not V8's. JavaScriptCore is to implement the
 //! same API on macOS.
 //!
-//! The crate is a Rust dylib with V8 inside, so code compiled into the crates
-//! that use it can't call V8: V8's own functions are hidden inside the dylib,
-//! where the `v8` crate's Rust code and C++ code call each other. A function
-//! that calls V8 must therefore be compiled here, not where it's called: it
-//! can't be generic or `#[inline]`, and no V8 type can be in the API. A
-//! generic function can call those that do, as host objects' interceptors do,
-//! but not the `v8` crate's own generic code that calls V8, such as the
-//! wrappers it makes of Rust callbacks, or `v8::cppgc::make_garbage_collected`
-//! (which is why host objects' wrappables are of one type, and box their
-//! values). A type that holds V8 handles drops them in its own `Drop`, since
-//! the drop code of its fields would be compiled where it's dropped. A
-//! function that breaks this fails to link in the crate that calls it.
-//!
-//! A type that only wraps a V8 handle, as [`Value`] wraps a `v8::Local`, can
-//! be in the API: crates that use it only move it, a pointer with no drop
-//! code, and its methods are compiled here.
+//! V8 is rusty_v8's prebuilt static library, which each binary that uses the
+//! crate links.
 //!
 //! Scripts call Rust through host objects: objects whose properties are
 //! implemented in Rust, by the crates that use this one; and through

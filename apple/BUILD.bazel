@@ -48,10 +48,9 @@ genrule(
     target_compatible_with = ["@platforms//os:macos"],
 )
 
-# The executable, a C `main` that runs the game from the Rust dylib //:dust_entry, which it
-# links dynamically. `macos_application` puts the dylibs its deps link (the game's, dust_v8's
-# and Rust's standard library's) in `Contents/Frameworks`, and sets the executable's rpath
-# to it.
+# The executable, a C `main` that runs the game from //:dust_entry, which it links
+# dynamically. `macos_application` puts the dylib in `Contents/Frameworks` and sets the
+# executable's rpath to it.
 cc_library(
     name = "main",
     srcs = ["main.c"],

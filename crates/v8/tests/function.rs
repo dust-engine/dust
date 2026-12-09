@@ -1,5 +1,4 @@
-//! JavaScript functions made of Rust closures, here, outside the dust_v8
-//! dylib, which calls them.
+//! JavaScript functions made of Rust closures.
 
 use std::cell::Cell;
 use std::rc::Rc;

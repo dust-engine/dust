@@ -1,5 +1,4 @@
-//! Rust reading the objects and arrays scripts pass it, here, outside the
-//! dust_v8 dylib.
+//! Rust reading the objects and arrays scripts pass it.
 
 use dust_v8::{Context, Exception, HostInterceptor, Key, Runtime, Scope, Value};
 
