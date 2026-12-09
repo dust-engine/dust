@@ -4,27 +4,31 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use dust_v8::{Context, Error, Exception, HostObject, Key, Members, Runtime, Scope, Value};
+use dust_v8::{
+    Class, Context, Error, Exception, HostInterceptor, Key, Members, Runtime, Scope, Value,
+};
 
 /// A point, whose members take and return primitives, but for its name.
 struct Point {
     x: Cell<f64>,
     y: Cell<f64>,
     name: String,
+    /// Its class, which `plus` makes the sum an object of.
+    class: Rc<Class>,
 }
 
 impl Point {
-    fn new(x: f64, y: f64, name: &str) -> Point {
+    fn new(x: f64, y: f64, name: &str, class: Rc<Class>) -> Point {
         Point {
             x: Cell::new(x),
             y: Cell::new(y),
             name: name.to_owned(),
+            class,
         }
     }
-}
 
-impl HostObject for Point {
-    fn members(members: &mut Members<Self>) {
+    /// Declares a point's members.
+    fn members(members: &mut Members<Point>) {
         members.getter("x", |point: &Point| point.x.get());
         members.setter("x", |point: &Point, x: f64| point.x.set(x));
         members.getter("y", |point: &Point| point.y.get());
@@ -64,8 +68,9 @@ impl HostObject for Point {
                 point.x.get() + other.x.get(),
                 point.y.get() + other.y.get(),
                 "sum",
+                point.class.clone(),
             );
-            Ok(cx.object(sum))
+            Ok(cx.instance(&point.class, sum))
         });
     }
 }
@@ -76,7 +81,8 @@ fn runtime() -> (Runtime, Context) {
     let context = runtime.new_context();
     runtime
         .enter(&context, |cx| {
-            let point = cx.object(Point::new(3.0, 4.0, "p"));
+            let class = Rc::new(cx.class("Point", Point::members));
+            let point = cx.instance(&class, Point::new(3.0, 4.0, "p", class.clone()));
             cx.set_global("p", point)
         })
         .unwrap();
@@ -297,7 +303,10 @@ impl Drop for Guard {
 /// whose elements it returns by index.
 struct Record(Vec<f64>);
 
-impl HostObject for Record {
+impl HostInterceptor for Record {
+    const INTERCEPT_INDEXED_GET: bool = true;
+    const INTERCEPT_INDEXED_KEYS: bool = true;
+
     fn get<'s>(
         &self,
         cx: &mut Scope<'s, '_>,
@@ -324,12 +333,11 @@ fn makes_classes_at_runtime() {
     let context = runtime.new_context();
     let class = runtime.enter(&context, |cx| {
         let guard = Guard(dropped.clone());
-        let class = cx.class::<Record>("Vec3", |members| {
+        let class = cx.class_with_interceptors::<Record>("Vec3", |members| {
             for (index, name) in ["x", "y", "z"].into_iter().enumerate() {
                 members.getter(name, move |record: &Record| record.0[index]);
             }
             members.method("guarded", move |_: &Record| guard.0.get() as f64);
-            members.enable_indexed_property_interceptor();
         });
         let vector = cx.instance(&class, Record(vec![1.0, 2.0, 3.0]));
         cx.set_global("v", vector).unwrap();
@@ -362,11 +370,8 @@ fn makes_classes_at_runtime() {
 /// work, and the interceptor passes the other properties to `get`.
 struct Mixed;
 
-impl HostObject for Mixed {
-    fn members(members: &mut Members<Self>) {
-        members.getter("declared", |_: &Mixed| 1.0);
-        members.enable_named_property_interceptor();
-    }
+impl HostInterceptor for Mixed {
+    const INTERCEPT_NAMED_GET: bool = true;
 
     fn get<'s>(
         &self,
@@ -386,7 +391,10 @@ fn mixes_members_and_named_properties() {
     let context = runtime.new_context();
     runtime
         .enter(&context, |cx| {
-            let mixed = cx.object(Mixed);
+            let class = cx.class_with_interceptors::<Mixed>("Mixed", |members| {
+                members.getter("declared", |_: &Mixed| 1.0);
+            });
+            let mixed = cx.instance(&class, Mixed);
             cx.set_global("m", mixed)
         })
         .unwrap();
@@ -399,4 +407,16 @@ fn mixes_members_and_named_properties() {
         cold_and_hot(rt, &context, "m[0]"),
         ["undefined", "undefined"]
     );
+}
+
+/// An object of a class is only of the type the class was made for.
+#[test]
+#[should_panic(expected = "made for a type other than class::Record")]
+fn checks_instance_types() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    runtime.enter(&context, |cx| {
+        let class = cx.class::<Mixed>("Mixed", |_| {});
+        cx.instance(&class, Record(vec![]));
+    });
 }

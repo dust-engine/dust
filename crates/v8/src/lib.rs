@@ -19,17 +19,18 @@
 //! be in the API: crates that use it only move it, a pointer with no drop
 //! code, and its methods are compiled here.
 //!
-//! Scripts call Rust through [`HostObject`]s: objects whose properties are
+//! Scripts call Rust through host objects: objects whose properties are
 //! implemented in Rust, by the crates that use this one; and through
 //! functions made from Rust closures ([`Scope::function`]). The garbage
 //! collector drops both with their JavaScript objects.
 //!
-//! A host object's type declares the members of its class ([`Members`]):
-//! accessors and methods, which V8 calls directly. Those whose arguments and
-//! results are Rust booleans and numbers, V8 calls directly from optimized
-//! code, as fast API calls, many times faster than the others. A class can
-//! also be made at runtime ([`Scope::class`]), for members known only then,
-//! such as a reflected type's fields.
+//! A host object is an object of a [`Class`], which Rust makes at runtime
+//! ([`Scope::class`]) with the members it declares ([`Members`]): accessors
+//! and methods, which V8 calls directly. Those whose arguments and results
+//! are Rust booleans and numbers, V8 calls directly from optimized code, as
+//! fast API calls, many times faster than the others. A class can also have
+//! interceptors, which call its type's [`HostInterceptor`] methods for the
+//! other properties ([`Scope::class_with_interceptors`]).
 //!
 //! Rust reads the values scripts pass it, objects and arrays among them
 //! ([`Object`], [`Array`]), without converting them.
@@ -40,7 +41,7 @@ use std::mem::ManuallyDrop;
 use std::sync::Once;
 
 use host::HostTemplates;
-pub use host::{Class, Error, HostObject, Key, Members, Method, Primitive, Returns};
+pub use host::{Class, Error, HostInterceptor, Key, Members, Method, Primitive, Returns};
 
 /// A JavaScript runtime, a V8 isolate: a heap, and the scripts that run in
 /// it, on the thread that made it. Its scripts run in [`Context`]s, which it
@@ -287,9 +288,9 @@ impl<'s> Exception<'s> {
     }
 }
 
-/// A V8 handle scope in a context, in which Rust code runs: a
-/// [`HostObject`]'s methods, a function's closure ([`Scope::function`]), or
-/// [`Runtime::enter`]'s. It makes and reads the values they take and return,
+/// A V8 handle scope in a context, in which Rust code runs: a host object's
+/// members and [`HostInterceptor`] methods, a function's closure
+/// ([`Scope::function`]), or [`Runtime::enter`]'s. It makes and reads the values they take and return,
 /// which live as long as it.
 #[repr(transparent)]
 pub struct Scope<'s, 'i>(v8::PinScope<'s, 'i>);

@@ -1,14 +1,15 @@
 //! `globalThis.world`: the Bevy world, as scripts see it, while Rust makes it
 //! available to them.
 
-use dust_v8::{Exception, HostObject, Key, Scope, Value};
+use dust_v8::{Exception, HostInterceptor, Key, Scope, Value};
 
 use crate::Scoped;
 
-/// The Bevy world, for scripts. Named `World` so that a console shows it as
-/// `#<World>`. It can access the world only while Rust sets it in its
-/// `Scoped`, and throws a `TypeError` otherwise, or while the world is
-/// borrowed already, as when Rust reads a script's getter that uses it.
+/// The Bevy world, for scripts. Its class is named `World`
+/// ([`JsPlugin`](crate::JsPlugin)), so that a console shows it as `#<World>`.
+/// It can access the world only while Rust sets it in its `Scoped`, and
+/// throws a `TypeError` otherwise, or while the world is borrowed already, as
+/// when Rust reads a script's getter that uses it.
 pub(crate) struct World(pub(crate) Scoped<bevy::ecs::world::World>);
 
 impl World {
@@ -24,7 +25,10 @@ impl World {
     }
 }
 
-impl HostObject for World {
+impl HostInterceptor for World {
+    const INTERCEPT_NAMED_GET: bool = true;
+    const INTERCEPT_NAMED_KEYS: bool = true;
+
     fn get<'s>(
         &self,
         cx: &mut Scope<'s, '_>,

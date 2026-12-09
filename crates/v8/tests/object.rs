@@ -1,7 +1,7 @@
 //! Rust reading the objects and arrays scripts pass it, here, outside the
 //! dust_v8 dylib.
 
-use dust_v8::{Context, Exception, HostObject, Key, Runtime, Scope, Value};
+use dust_v8::{Context, Exception, HostInterceptor, Key, Runtime, Scope, Value};
 
 /// `value`, as Rust reads it: arrays and objects field by field.
 fn describe<'s>(cx: &mut Scope<'s, '_>, value: Value<'s>) -> Result<String, Exception<'s>> {
@@ -44,7 +44,10 @@ fn argument<'s>(cx: &mut Scope<'s, '_>, args: &[Value<'s>], index: usize) -> Val
 /// Returns `answer`, which it lists.
 struct Answers;
 
-impl HostObject for Answers {
+impl HostInterceptor for Answers {
+    const INTERCEPT_NAMED_GET: bool = true;
+    const INTERCEPT_NAMED_KEYS: bool = true;
+
     fn get<'s>(
         &self,
         cx: &mut Scope<'s, '_>,
@@ -114,7 +117,8 @@ fn runtime() -> (Runtime, Context) {
                 cx.string(kind)
             });
             cx.set_global("kind", kind)?;
-            let host = cx.object(Answers);
+            let class = cx.class_with_interceptors::<Answers>("Answers", |_| {});
+            let host = cx.instance(&class, Answers);
             cx.set_global("host", host)
         })
         .unwrap();

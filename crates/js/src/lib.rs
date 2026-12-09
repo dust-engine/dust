@@ -19,6 +19,7 @@ use std::cell::Cell;
 use std::ptr::NonNull;
 
 use bevy::prelude::*;
+use dust_v8::Class;
 pub use dust_v8::{Context, Runtime};
 
 /// Puts a [`Runtime`] in the world, as a NonSend resource, with the console's
@@ -28,18 +29,21 @@ pub struct JsPlugin;
 impl Plugin for JsPlugin {
     fn build(&self, app: &mut App) {
         let mut runtime = Runtime::new();
-        let console = Console {
-            context: runtime.new_context(),
-        };
+        let context = runtime.new_context();
+        let world = runtime.enter(&context, |cx| {
+            cx.class_with_interceptors::<world::World>("World", |_| {})
+        });
+        let console = Console { context, world };
         app.insert_non_send(runtime)
             .insert_non_send(console)
             .add_systems(Last, |mut runtime: NonSendMut<Runtime>| runtime.run_tasks());
     }
 }
 
-/// The console's context, a NonSend resource.
+/// The console's context, a NonSend resource, and the class of its `world`s.
 struct Console {
     context: Context,
+    world: Class,
 }
 
 /// Runs `source` in the console's context, as
@@ -55,7 +59,7 @@ pub fn eval_console_command(world: &mut World, source: &str) -> Result<String, S
     let mut runtime = world.remove_non_send::<Runtime>().unwrap();
     let console = world.remove_non_send::<Console>().unwrap();
     let result = runtime.enter(&console.context, |cx| {
-        let object = cx.object(world::World(Scoped::default()));
+        let object = cx.instance(&console.world, world::World(Scoped::default()));
         cx.set_global("world", object)?;
         let scoped = &object
             .as_host::<world::World>(cx)

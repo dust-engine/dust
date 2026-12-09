@@ -1,12 +1,12 @@
 //! Host objects: JavaScript objects whose properties are implemented in Rust;
 //! and JavaScript functions made from Rust closures.
 //!
-//! Each type of host object has a class of its own, made with its first
-//! object from the members the type declares ([`HostObject::members`]):
+//! Host objects are objects of classes Rust makes at runtime ([`Scope::class`]),
+//! each for one type of Rust value, with the members it's given ([`Members`]):
 //! accessors and methods, which V8 calls without going through the object's
-//! interceptors; and interceptors, through which V8 calls the type's
-//! [`HostObject`] methods for the other properties. A class can also be made
-//! at runtime, from members known only then ([`Scope::class`]).
+//! interceptors; and, for a type that implements [`HostInterceptor`], the
+//! interceptors it asks for ([`Scope::class_with_interceptors`]), through
+//! which V8 calls its methods for the other properties.
 //!
 //! V8 calls generic functions here, monomorphized for the type: the
 //! interceptors, and each member's callbacks, generic over its closure's type.
@@ -39,7 +39,6 @@
 
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 use std::mem::{self, ManuallyDrop, MaybeUninit};
@@ -61,40 +60,43 @@ const WRAPPABLE_TAG: u16 = 1;
 /// without allocating.
 const NAME_BUFFER: usize = 128;
 
-/// A JavaScript object whose properties are implemented in Rust.
+/// The Rust value of host objects whose properties, besides their class's
+/// members, are implemented in Rust: a script that reads, writes or lists
+/// them calls [`get`](Self::get), [`set`](Self::set) and [`keys`](Self::keys),
+/// through the interceptors of a class made with
+/// [`Scope::class_with_interceptors`]. Each of those can decline a property,
+/// which V8 then looks up as it would on an ordinary object: among the
+/// object's own properties, then its prototype's, such as `toString`.
 ///
-/// Its class has the members the type declares ([`members`](Self::members)),
-/// which V8 calls directly; for the other properties, if the class has
-/// interceptors, a script that reads, writes or lists them calls
-/// [`get`](Self::get), [`set`](Self::set) and [`keys`](Self::keys). Each of
-/// those can decline a property, which V8 then looks up as it would on an
-/// ordinary object: among the object's own properties, then its prototype's,
-/// such as `toString`.
+/// The class has only the interceptors the type asks for with its constants,
+/// which are all `false` unless it sets them: implementing a method doesn't
+/// install the interceptor that calls it.
 ///
-/// The object is made with [`Scope::object`], and dropped once it's
-/// unreachable and the garbage collector frees it, or with its runtime. The
-/// collector frees host objects only in major collections, which V8 runs as
-/// the heap grows, and in
-/// [`Runtime::collect_garbage`](crate::Runtime::collect_garbage); and drops
-/// them as it sweeps, which can happen during any call to this crate that
-/// has V8 allocate, so their `Drop` can run while other Rust code is in the
-/// middle of a call.
-///
-/// The methods and members take `&self`: a script can call them again on the
-/// same object while one of them runs, so state that changes lives in a
-/// `Cell` or `RefCell`.
-pub trait HostObject: 'static {
-    /// Declares the members of the type's class, once per runtime, with its
-    /// first object. The default declares none, and has interceptors call
-    /// [`get`](Self::get), [`set`](Self::set) and [`keys`](Self::keys) for
-    /// every property ([`Members::named`], [`Members::indexed`]).
-    fn members(members: &mut Members<Self>)
-    where
-        Self: Sized,
-    {
-        members.enable_named_property_interceptor();
-        members.enable_indexed_property_interceptor();
-    }
+/// The methods take `&self`: a script can call them again on the same object
+/// while one of them runs, so state that changes lives in a `Cell` or
+/// `RefCell`.
+pub trait HostInterceptor: 'static {
+    /// Whether the class has a getter interceptor for the properties whose
+    /// keys aren't array indices, which calls [`get`](Self::get). V8 then
+    /// calls it first for every such property, members included, and calls
+    /// no member through its fast callback.
+    const INTERCEPT_NAMED_GET: bool = false;
+    /// Whether the class has a setter interceptor for the properties whose
+    /// keys aren't array indices, which calls [`set`](Self::set).
+    const INTERCEPT_NAMED_SET: bool = false;
+    /// Whether the class has a getter interceptor for the properties whose
+    /// keys are array indices, such as a list's elements, which calls
+    /// [`get`](Self::get). It doesn't slow down the members.
+    const INTERCEPT_INDEXED_GET: bool = false;
+    /// Whether the class has a setter interceptor for the properties whose
+    /// keys are array indices, which calls [`set`](Self::set).
+    const INTERCEPT_INDEXED_SET: bool = false;
+    /// Whether listing the object's keys, as `Object.keys` does, lists those
+    /// [`keys`](Self::keys) returns that aren't array indices.
+    const INTERCEPT_NAMED_KEYS: bool = false;
+    /// Whether listing the object's keys lists those [`keys`](Self::keys)
+    /// returns that are array indices.
+    const INTERCEPT_INDEXED_KEYS: bool = false;
 
     /// The value of the property `key`, or `None` to decline it, so that V8
     /// looks it up as on an ordinary object.
@@ -139,8 +141,9 @@ pub enum Key<'a> {
     Index(u32),
 }
 
-/// The members of a class of host objects of the type `T`, as declared in
-/// [`HostType::members`].
+/// The members of a class of host objects whose Rust values are `T`s, which
+/// the closure given to [`Scope::class`] or
+/// [`Scope::class_with_interceptors`] declares.
 ///
 /// A member declared with [`getter`](Self::getter),
 /// [`setter`](Self::setter) or [`method`](Self::method) may take
@@ -148,7 +151,7 @@ pub enum Key<'a> {
 /// This allows V8 to call it directly from optimized code as a fast API
 /// call, which is many times faster than
 /// a call through its slow callback.
-/// 
+///
 /// A member declared with [`js_getter`](Self::js_getter),
 /// [`js_setter`](Self::js_setter) or
 /// [`js_method`](Self::js_method) takes the object, a [`Scope`] and a list of
@@ -283,23 +286,6 @@ impl<T: 'static> Members<T> {
 
         let member = Member::new(name, MemberKind::Method, call::<T, F>, &[], 0, method);
         self.list.members.push(member);
-    }
-}
-
-impl<T: HostObject> Members<T> {
-    /// Adds a named property interceptor, which calls the type's
-    /// [`HostObject`] methods for the properties whose keys aren't array
-    /// indices. V8 then calls it first for every such property, members
-    /// included, and calls no member through its fast callback.
-    pub fn enable_named_property_interceptor(&mut self) {
-        self.list.named_property_interceptor_enabled = true;
-    }
-
-    /// Adds an indexed property interceptor, which calls the type's
-    /// [`HostObject`] methods for the properties whose keys are array
-    /// indices, such as a list's elements. It doesn't slow down the members.
-    pub fn enable_indexed_property_interceptor(&mut self) {
-        self.list.indexed_property_interceptor_enabled = true;
     }
 }
 
@@ -717,14 +703,10 @@ unsafe fn fast_values(
     (receiver, data)
 }
 
-/// A class's members, as declared in [`HostType::members`]
+/// A class's members, as [`Members`] collects them.
 #[derive(Default)]
 struct MemberList {
     members: Vec<Member>,
-    /// Whether the class has a named property interceptor.
-    named_property_interceptor_enabled: bool,
-    /// Whether the class has an indexed property interceptor.
-    indexed_property_interceptor_enabled: bool,
 }
 
 impl Member {
@@ -748,17 +730,34 @@ impl Member {
     }
 }
 
-/// A class of host objects of the type `T`, made at runtime with the members
-/// it was given ([`Scope::class`]), whose objects [`Scope::instance`] makes.
-/// It can be used only in the runtime that made it, while that runtime
-/// exists, but it can be dropped after it.
-pub struct Class<T> {
+/// A class of host objects, whose Rust values are of the type it was made
+/// for, with the members it was given ([`Scope::class`]) and, if that type is
+/// a [`HostInterceptor`], the interceptors it asks for
+/// ([`Scope::class_with_interceptors`]). [`Scope::instance`] makes its
+/// objects, which work without it once made. It can be used only in the
+/// runtime that made it, while that runtime exists, but it can be dropped
+/// after it.
+///
+/// A host object is dropped once it's unreachable and the garbage collector
+/// frees it, or with its runtime. The collector frees host objects only in
+/// major collections, which V8 runs as the heap grows, and in
+/// [`Runtime::collect_garbage`](crate::Runtime::collect_garbage); and drops
+/// them as it sweeps, which can happen during any call to this crate that
+/// has V8 allocate, so their `Drop` can run while other Rust code is in the
+/// middle of a call.
+///
+/// Its members take `&T`: a script can call them again on the same object
+/// while one of them runs, so state that changes lives in a `Cell` or
+/// `RefCell`.
+pub struct Class {
     // Dropped in `Drop`.
     template: ManuallyDrop<v8::Global<v8::FunctionTemplate>>,
-    _type: PhantomData<fn(T)>,
+    /// The type of its objects' Rust values, which its members and
+    /// interceptors take.
+    type_id: TypeId,
 }
 
-impl<T> Drop for Class<T> {
+impl Drop for Class {
     fn drop(&mut self) {
         // SAFETY: it's not used again.
         unsafe { drop_class(&mut self.template) };
@@ -777,61 +776,144 @@ unsafe fn drop_class(template: &mut ManuallyDrop<v8::Global<v8::FunctionTemplate
 }
 
 impl<'s> Scope<'s, '_> {
-    /// A host object of the type's class ([`HostObject::members`]), whose
-    /// Rust value is `object`.
-    pub fn object<T: HostObject>(&mut self, object: T) -> Value<'s> {
-        let class = HostType::of::<T>().template(&mut self.0);
-        // SAFETY: the wrappable holds a `T`, the type of the class's members.
-        unsafe { self.instantiate(class, JSWrappedObject::new(object)) }
-    }
-
-    /// A class of host objects of the type `T`, named `name`, whose members
-    /// `declare` declares, rather than [`HostObject::members`]: for a type
-    /// whose objects' members are known only at runtime, such as a reflected
-    /// type's fields. Its interceptors, if `declare` adds them, call `T`'s
-    /// [`HostObject`] methods.
-    pub fn class<T: HostObject>(
+    /// A class named `name` of host objects whose Rust values are `T`s, as
+    /// [`class`](Self::class) makes, with the interceptors `T` asks for
+    /// ([`HostInterceptor`]), which call its methods for the properties that
+    /// aren't members.
+    pub fn class_with_interceptors<T: HostInterceptor>(
         &mut self,
         name: &str,
         declare: impl FnOnce(&mut Members<T>),
-    ) -> Class<T> {
+    ) -> Class {
         let mut members = Members::new();
         declare(&mut members);
-        Class {
-            template: self.class_erased(name, HostType::of::<T>(), members.list),
-            _type: PhantomData,
-        }
+        self.class_inner(name, TypeId::of::<T>(), Some(HostType::of::<T>()), members.list)
     }
 
-    /// A class named `name` of host objects of the type `ty`, with `members`,
-    /// in a handle that its `Class` drops; type-erased, as `class` is generic
-    /// and this calls V8.
-    fn class_erased(
+    /// A class named `name` of host objects whose Rust values are `T`s, with
+    /// the members `declare` declares, and no interceptors.
+    pub fn class<T: 'static>(
         &mut self,
         name: &str,
-        ty: &HostType,
+        declare: impl FnOnce(&mut Members<T>),
+    ) -> Class {
+        let mut members = Members::new();
+        declare(&mut members);
+        self.class_inner(name, TypeId::of::<T>(), None, members.list)
+    }
+
+    /// A class named `name` of host objects whose Rust values are of the type
+    /// `type_id`, with `members`, and `ty`'s interceptors, if any;
+    /// type-erased, as `class` and `class_with_interceptors` are generic and
+    /// this calls V8.
+    fn class_inner(
+        &mut self,
+        name: &str,
+        type_id: TypeId,
+        ty: Option<&HostType>,
         members: MemberList,
-    ) -> ManuallyDrop<v8::Global<v8::FunctionTemplate>> {
-        let template = ty.class(&mut self.0, name, members);
-        ManuallyDrop::new(v8::Global::new(&self.0, template))
+    ) -> Class {
+        let scope = &mut self.0;
+        let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
+        class.set_class_name(v8::String::new(scope, name).unwrap());
+        // Has V8 check, for each call to a member, that the receiver is an object
+        // of the class, which the callbacks rely on.
+        let signature = v8::Signature::new(scope, class);
+        let instance = class.instance_template(scope);
+        let prototype = class.prototype_template(scope);
+        let mut accessors: Vec<(String, [Option<v8::Local<v8::FunctionTemplate>>; 2])> = Vec::new();
+        for member in members.members {
+            let mut builder = v8::FunctionTemplate::builder_raw(member.call)
+                .signature(signature)
+                .length(member.length)
+                .constructor_behavior(v8::ConstructorBehavior::Throw);
+            if let Some(wrappable) = member.closure {
+                builder = builder.data(wrappable.into_data(scope).into());
+            }
+            let function = if member.fast.is_empty() {
+                builder.build(scope)
+            } else {
+                builder.build_fast(scope, member.fast)
+            };
+            let side = match member.kind {
+                MemberKind::Getter => 0,
+                MemberKind::Setter => 1,
+                MemberKind::Method => {
+                    let key = v8::String::new(scope, &member.name).unwrap();
+                    prototype.set_with_attr(
+                        key.into(),
+                        function.into(),
+                        v8::PropertyAttribute::DONT_ENUM,
+                    );
+                    continue;
+                }
+            };
+            match accessors.iter_mut().find(|(name, _)| *name == member.name) {
+                Some((_, sides)) => sides[side] = Some(function),
+                None => {
+                    let mut sides = [None, None];
+                    sides[side] = Some(function);
+                    accessors.push((member.name, sides));
+                }
+            }
+        }
+        for (name, [getter, setter]) in accessors {
+            let key = v8::String::new(scope, &name).unwrap();
+            prototype.set_accessor_property(
+                key.into(),
+                getter,
+                setter,
+                v8::PropertyAttribute::NONE,
+            );
+        }
+        if let Some(ty) = ty {
+            if ty.named_get.is_some() || ty.named_set.is_some() || ty.named_keys.is_some() {
+                let mut config = v8::NamedPropertyHandlerConfiguration::new();
+                if let Some(get) = ty.named_get {
+                    config = config.getter_raw(get);
+                }
+                if let Some(set) = ty.named_set {
+                    config = config.setter_raw(set);
+                }
+                if let Some(keys) = ty.named_keys {
+                    config = config.enumerator_raw(keys);
+                }
+                config = config.flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS);
+                instance.set_named_property_handler(config);
+            }
+            if ty.indexed_get.is_some() || ty.indexed_set.is_some() || ty.indexed_keys.is_some() {
+                let mut config = v8::IndexedPropertyHandlerConfiguration::new();
+                if let Some(get) = ty.indexed_get {
+                    config = config.getter_raw(get);
+                }
+                if let Some(set) = ty.indexed_set {
+                    config = config.setter_raw(set);
+                }
+                if let Some(keys) = ty.indexed_keys {
+                    config = config.enumerator_raw(keys);
+                }
+                instance.set_indexed_property_handler(config);
+            }
+        }
+        Class {
+            template: ManuallyDrop::new(v8::Global::new(&self.0, class)),
+            type_id,
+        }
     }
 
     /// A host object of the class `class`, whose Rust value is `object`.
     ///
-    /// Panics if another runtime, or one that's been dropped, made `class`.
-    pub fn instance<T: HostObject>(&mut self, class: &Class<T>, object: T) -> Value<'s> {
-        let class = self.local_class(&class.template);
-        // SAFETY: the wrappable holds a `T`, the type of the class's members.
+    /// Panics if `class` was made for another type than `T`, or if another
+    /// runtime, or one that's been dropped, made it.
+    pub fn instance<T: 'static>(&mut self, class: &Class, object: T) -> Value<'s> {
+        assert!(
+            class.type_id == TypeId::of::<T>(),
+            "`class` was made for a type other than {}",
+            std::any::type_name::<T>(),
+        );
+        // SAFETY: the wrappable holds a `T`, the type of the class's members,
+        // as checked above.
         unsafe { self.instantiate(class, JSWrappedObject::new(object)) }
-    }
-
-    /// A local handle to `class`'s template, made in this crate, as
-    /// `v8::Local::new` calls V8, which `instance`, being generic, can't.
-    fn local_class(
-        &mut self,
-        class: &v8::Global<v8::FunctionTemplate>,
-    ) -> v8::Local<'s, v8::FunctionTemplate> {
-        v8::Local::new(&self.0, class)
     }
 
     /// An object of `class`, which wraps `wrappable`.
@@ -839,11 +921,8 @@ impl<'s> Scope<'s, '_> {
     /// # Safety
     ///
     /// `wrappable` must hold a value of the type `class`'s members take.
-    unsafe fn instantiate(
-        &mut self,
-        class: v8::Local<v8::FunctionTemplate>,
-        wrappable: JSWrappedObject,
-    ) -> Value<'s> {
+    unsafe fn instantiate(&mut self, class: &Class, wrappable: JSWrappedObject) -> Value<'s> {
+        let class = v8::Local::new(&self.0, &*class.template);
         let scope = &mut self.0;
         let template = class.instance_template(scope);
         // A class's objects have only accessors, so making one only
@@ -858,7 +937,7 @@ impl<'s> Scope<'s, '_> {
     /// with, and returns what `f` returns, or throws what it throws, or an
     /// `Error` if it panics. It isn't a constructor: `new` throws. `f` is
     /// dropped once the function is unreachable and the garbage collector
-    /// frees it, as a [`HostObject`] is, or with the runtime.
+    /// frees it, as a host object is, or with the runtime.
     ///
     /// `f` is `Fn`: a script can call the function again while it runs, so
     /// state that changes lives in a `Cell` or `RefCell`.
@@ -1027,7 +1106,12 @@ unsafe fn slow_typed(
 #[inline]
 unsafe fn member<'a, T, F>(this: NonNull<()>, data: NonNull<()>) -> (&'a T, &'a F) {
     // SAFETY: the caller's.
-    unsafe { (this.cast::<T>().as_ref(), JSWrappedObject::closure::<F>(|| data)) }
+    unsafe {
+        (
+            this.cast::<T>().as_ref(),
+            JSWrappedObject::closure::<F>(|| data),
+        )
+    }
 }
 
 /// The Rust value in the wrappable `object` wraps.
@@ -1097,7 +1181,7 @@ unsafe fn finish<'s>(
 impl<'s> Value<'s> {
     /// The value if it's a host object of the type `T`, which stays alive
     /// for as long as the scope.
-    pub fn as_host<T: HostObject>(self, cx: &mut Scope<'s, '_>) -> Option<&'s T> {
+    pub fn as_host<T: 'static>(self, cx: &mut Scope<'s, '_>) -> Option<&'s T> {
         /// The Rust value in `value`'s wrappable, if it's a host object of the
         /// type `type_id`, which its wrappable records.
         fn host_value(
@@ -1253,7 +1337,8 @@ impl JSWrappedObject {
         object: v8::Local<v8::Object>,
     ) -> Option<&'a Self> {
         // SAFETY: only `JSWrappedObject`s are wrapped with this tag.
-        let wrappable = unsafe { v8::Object::unwrap::<WRAPPABLE_TAG, JSWrappedObject>(isolate, object) }?;
+        let wrappable =
+            unsafe { v8::Object::unwrap::<WRAPPABLE_TAG, JSWrappedObject>(isolate, object) }?;
         // SAFETY: the caller's.
         Some(unsafe { &*(wrappable.as_ref() as *const JSWrappedObject) })
     }
@@ -1358,123 +1443,13 @@ impl<'s> Scope<'s, '_> {
     }
 }
 
-/// A runtime's templates, in a slot of its isolate, where [`Scope::object`]
-/// and [`Scope::function`] find them, each made the first time.
+/// A runtime's templates, in a slot of its isolate, where functions and
+/// members find them, each made the first time.
 #[derive(Default)]
 pub(crate) struct HostTemplates {
-    /// Host objects' classes, by their types.
-    types: HashMap<TypeId, v8::Global<v8::FunctionTemplate>>,
     /// The template of functions' and members' data, objects that only wrap
     /// their wrappables.
     data: Option<v8::Global<v8::ObjectTemplate>>,
-}
-
-impl HostType {
-    /// The class of the host objects of the type, made the first time, named
-    /// for the type, with the members it declares.
-    fn template<'s>(
-        &self,
-        scope: &mut v8::PinScope<'s, '_>,
-    ) -> v8::Local<'s, v8::FunctionTemplate> {
-        let templates = scope.get_slot::<HostTemplates>().unwrap();
-        if let Some(template) = templates.types.get(&self.type_id) {
-            return v8::Local::new(scope, template);
-        }
-        // The type's own name, without its path or generic arguments.
-        let name = (self.name)();
-        let name = name.split('<').next().unwrap_or(name);
-        let name = name.rsplit("::").next().unwrap_or(name);
-        let template = self.class(scope, name, (self.members)());
-        let global = v8::Global::new(scope, template);
-        scope
-            .get_slot_mut::<HostTemplates>()
-            .unwrap()
-            .types
-            .insert(self.type_id, global);
-        template
-    }
-
-    /// A class named `name` of host objects of the type, with `members`:
-    /// its accessors, with one function each for getting and setting, and its
-    /// methods on its prototype template, and the type's
-    /// interceptors if `members` adds them.
-    fn class<'s>(
-        &self,
-        scope: &mut v8::PinScope<'s, '_>,
-        name: &str,
-        members: MemberList,
-    ) -> v8::Local<'s, v8::FunctionTemplate> {
-        let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
-        class.set_class_name(v8::String::new(scope, name).unwrap());
-        // Has V8 check, for each call to a member, that the receiver is an object
-        // of the class, which the callbacks rely on.
-        let signature = v8::Signature::new(scope, class);
-        let instance = class.instance_template(scope);
-        let prototype = class.prototype_template(scope);
-        let mut accessors: Vec<(String, [Option<v8::Local<v8::FunctionTemplate>>; 2])> = Vec::new();
-        for member in members.members {
-            let mut builder = v8::FunctionTemplate::builder_raw(member.call)
-                .signature(signature)
-                .length(member.length)
-                .constructor_behavior(v8::ConstructorBehavior::Throw);
-            if let Some(wrappable) = member.closure {
-                builder = builder.data(wrappable.into_data(scope).into());
-            }
-            let function = if member.fast.is_empty() {
-                builder.build(scope)
-            } else {
-                builder.build_fast(scope, member.fast)
-            };
-            let side = match member.kind {
-                MemberKind::Getter => 0,
-                MemberKind::Setter => 1,
-                MemberKind::Method => {
-                    let key = v8::String::new(scope, &member.name).unwrap();
-                    prototype.set_with_attr(
-                        key.into(),
-                        function.into(),
-                        v8::PropertyAttribute::DONT_ENUM,
-                    );
-                    continue;
-                }
-            };
-            match accessors.iter_mut().find(|(name, _)| *name == member.name) {
-                Some((_, sides)) => sides[side] = Some(function),
-                None => {
-                    let mut sides = [None, None];
-                    sides[side] = Some(function);
-                    accessors.push((member.name, sides));
-                }
-            }
-        }
-        for (name, [getter, setter]) in accessors {
-            let key = v8::String::new(scope, &name).unwrap();
-            prototype.set_accessor_property(
-                key.into(),
-                getter,
-                setter,
-                v8::PropertyAttribute::NONE,
-            );
-        }
-        if members.named_property_interceptor_enabled {
-            instance.set_named_property_handler(
-                v8::NamedPropertyHandlerConfiguration::new()
-                    .getter_raw(self.named_get)
-                    .setter_raw(self.named_set)
-                    .enumerator_raw(self.named_keys)
-                    .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS),
-            );
-        }
-        if members.indexed_property_interceptor_enabled {
-            instance.set_indexed_property_handler(
-                v8::IndexedPropertyHandlerConfiguration::new()
-                    .getter_raw(self.indexed_get)
-                    .setter_raw(self.indexed_set)
-                    .enumerator_raw(self.indexed_keys),
-            );
-        }
-        class
-    }
 }
 
 /// Stops scripts from constructing this host object directly.
@@ -1493,28 +1468,20 @@ fn illegal_constructor<'s>(
     scope.throw_exception(error.0);
 }
 
-/// Metadata about a host object's type
+/// The interceptors a [`HostInterceptor`] type asks for, which its classes
+/// have.
 struct HostType {
-    type_id: TypeId,
-    name: fn() -> &'static str,
-    members: fn() -> MemberList,
-    named_get: v8::NamedPropertyGetterCallback,
-    named_set: v8::NamedPropertySetterCallback,
-    named_keys: v8::NamedPropertyEnumeratorCallback,
-    indexed_get: v8::IndexedPropertyGetterCallback,
-    indexed_set: v8::IndexedPropertySetterCallback,
-    indexed_keys: v8::IndexedPropertyEnumeratorCallback,
+    named_get: Option<v8::NamedPropertyGetterCallback>,
+    named_set: Option<v8::NamedPropertySetterCallback>,
+    named_keys: Option<v8::NamedPropertyEnumeratorCallback>,
+    indexed_get: Option<v8::IndexedPropertyGetterCallback>,
+    indexed_set: Option<v8::IndexedPropertySetterCallback>,
+    indexed_keys: Option<v8::IndexedPropertyEnumeratorCallback>,
 }
 
 impl HostType {
-    fn of<T: HostObject>() -> &'static HostType {
-        fn members<T: HostObject>() -> MemberList {
-            let mut members = Members::new();
-            T::members(&mut members);
-            members.list
-        }
-
-        /// A generic interceptor's call of its type's [`HostObject::get`], given its
+    const fn of<T: HostInterceptor>() -> &'static HostType {
+        /// A generic interceptor's call of its type's [`HostInterceptor::get`], given its
         /// holder's Rust value, as [`intercept_get`] makes it.
         type Get<'a> = dyn for<'s> FnMut(
                 &mut Scope<'s, '_>,
@@ -1523,7 +1490,7 @@ impl HostType {
             ) -> Result<Option<Value<'s>>, Exception<'s>>
             + 'a;
 
-        /// A generic interceptor's call of its type's [`HostObject::set`], as
+        /// A generic interceptor's call of its type's [`HostInterceptor::set`], as
         /// [`intercept_set`] makes it.
         type Set<'a> = dyn for<'s> FnMut(
                 &mut Scope<'s, '_>,
@@ -1533,7 +1500,7 @@ impl HostType {
             ) -> Result<bool, Exception<'s>>
             + 'a;
 
-        /// A generic interceptor's call of its type's [`HostObject::keys`], as
+        /// A generic interceptor's call of its type's [`HostInterceptor::keys`], as
         /// [`intercept_keys`] makes it.
         type Keys<'a> = dyn for<'s> FnMut(&mut Scope<'s, '_>, NonNull<()>) -> Result<Vec<String>, Exception<'s>>
             + 'a;
@@ -1730,13 +1697,13 @@ impl HostType {
             wrappable.expect("a host object wraps a wrappable").value
         }
 
-        // The interceptors of `T`'s template, each of which calls one of
+        // The interceptors of `T`'s classes, each of which calls one of
         // `intercept_get`, `intercept_set` and `intercept_keys`, which calls
         // back into it once, to call `T`'s method.
         //
-        // SAFETY: V8 calls them only as the interceptors of `T`'s template,
-        // which `template` registers them as, whose holders wrap `T`s.
-        unsafe extern "C" fn named_get<T: HostObject>(
+        // SAFETY: V8 calls them only as the interceptors of `T`'s classes,
+        // which `class_inner` registers them as, whose holders wrap `T`s.
+        unsafe extern "C" fn named_get<T: HostInterceptor>(
             key: v8::SealedLocal<v8::Name>,
             info: *const v8::PropertyCallbackInfo<v8::Value>,
         ) -> v8::Intercepted {
@@ -1747,7 +1714,7 @@ impl HostType {
             }
         }
 
-        unsafe extern "C" fn indexed_get<T: HostObject>(
+        unsafe extern "C" fn indexed_get<T: HostInterceptor>(
             index: u32,
             info: *const v8::PropertyCallbackInfo<v8::Value>,
         ) -> v8::Intercepted {
@@ -1760,7 +1727,7 @@ impl HostType {
             }
         }
 
-        unsafe extern "C" fn named_set<T: HostObject>(
+        unsafe extern "C" fn named_set<T: HostInterceptor>(
             key: v8::SealedLocal<v8::Name>,
             value: v8::SealedLocal<v8::Value>,
             info: *const v8::PropertyCallbackInfo<v8::Boolean>,
@@ -1775,7 +1742,7 @@ impl HostType {
             }
         }
 
-        unsafe extern "C" fn indexed_set<T: HostObject>(
+        unsafe extern "C" fn indexed_set<T: HostInterceptor>(
             index: u32,
             value: v8::SealedLocal<v8::Value>,
             info: *const v8::PropertyCallbackInfo<v8::Boolean>,
@@ -1790,7 +1757,7 @@ impl HostType {
             }
         }
 
-        unsafe extern "C" fn named_keys<T: HostObject>(
+        unsafe extern "C" fn named_keys<T: HostInterceptor>(
             info: *const v8::PropertyCallbackInfo<v8::Array>,
         ) {
             unsafe {
@@ -1800,7 +1767,7 @@ impl HostType {
             }
         }
 
-        unsafe extern "C" fn indexed_keys<T: HostObject>(
+        unsafe extern "C" fn indexed_keys<T: HostInterceptor>(
             info: *const v8::PropertyCallbackInfo<v8::Array>,
         ) {
             unsafe {
@@ -1812,15 +1779,36 @@ impl HostType {
 
         const {
             &HostType {
-                type_id: TypeId::of::<T>(),
-                name: std::any::type_name::<T>,
-                members: members::<T>,
-                named_get: named_get::<T>,
-                named_set: named_set::<T>,
-                named_keys: named_keys::<T>,
-                indexed_get: indexed_get::<T>,
-                indexed_set: indexed_set::<T>,
-                indexed_keys: indexed_keys::<T>,
+                named_get: if T::INTERCEPT_NAMED_GET {
+                    Some(named_get::<T>)
+                } else {
+                    None
+                },
+                named_set: if T::INTERCEPT_NAMED_SET {
+                    Some(named_set::<T>)
+                } else {
+                    None
+                },
+                indexed_get: if T::INTERCEPT_INDEXED_GET {
+                    Some(indexed_get::<T>)
+                } else {
+                    None
+                },
+                indexed_set: if T::INTERCEPT_INDEXED_SET {
+                    Some(indexed_set::<T>)
+                } else {
+                    None
+                },
+                named_keys: if T::INTERCEPT_NAMED_KEYS {
+                    Some(named_keys::<T>)
+                } else {
+                    None
+                },
+                indexed_keys: if T::INTERCEPT_INDEXED_KEYS {
+                    Some(indexed_keys::<T>)
+                } else {
+                    None
+                },
             }
         }
     }

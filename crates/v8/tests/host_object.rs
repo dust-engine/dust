@@ -8,12 +8,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, ThreadId};
 
-use dust_v8::{Exception, HostObject, Key, Runtime, Scope, Value};
+use dust_v8::{Class, Exception, HostInterceptor, Key, Runtime, Scope, Value};
+
+/// A host object of a class of its own, named `name`, with no members but
+/// `T`'s interceptors.
+fn object<'s, T: HostInterceptor>(cx: &mut Scope<'s, '_>, name: &str, value: T) -> Value<'s> {
+    let class = cx.class_with_interceptors::<T>(name, |_| {});
+    cx.instance(&class, value)
+}
 
 /// Returns some properties, and declines the others.
 struct Answers;
 
-impl HostObject for Answers {
+impl HostInterceptor for Answers {
+    const INTERCEPT_NAMED_GET: bool = true;
+    const INTERCEPT_INDEXED_GET: bool = true;
+    const INTERCEPT_NAMED_KEYS: bool = true;
+    const INTERCEPT_INDEXED_KEYS: bool = true;
+
     fn get<'s>(
         &self,
         cx: &mut Scope<'s, '_>,
@@ -60,7 +72,14 @@ fn key_text(key: Key) -> String {
     }
 }
 
-impl HostObject for Store {
+impl HostInterceptor for Store {
+    const INTERCEPT_NAMED_GET: bool = true;
+    const INTERCEPT_NAMED_SET: bool = true;
+    const INTERCEPT_INDEXED_GET: bool = true;
+    const INTERCEPT_INDEXED_SET: bool = true;
+    const INTERCEPT_NAMED_KEYS: bool = true;
+    const INTERCEPT_INDEXED_KEYS: bool = true;
+
     fn get<'s>(
         &self,
         cx: &mut Scope<'s, '_>,
@@ -120,9 +139,31 @@ impl HostObject for Store {
 struct Maker {
     made: Rc<Cell<usize>>,
     dropped: Rc<Cell<usize>>,
+    /// Its class, which its children are objects of.
+    class: Rc<Class>,
 }
 
-impl HostObject for Maker {
+impl Maker {
+    /// A maker, the first of its class, which counts with `made` and
+    /// `dropped`.
+    fn object<'s>(
+        cx: &mut Scope<'s, '_>,
+        made: &Rc<Cell<usize>>,
+        dropped: &Rc<Cell<usize>>,
+    ) -> Value<'s> {
+        let class = Rc::new(cx.class_with_interceptors::<Maker>("Maker", |_| {}));
+        let maker = Maker {
+            made: made.clone(),
+            dropped: dropped.clone(),
+            class: class.clone(),
+        };
+        cx.instance(&class, maker)
+    }
+}
+
+impl HostInterceptor for Maker {
+    const INTERCEPT_NAMED_GET: bool = true;
+
     fn get<'s>(
         &self,
         cx: &mut Scope<'s, '_>,
@@ -135,8 +176,9 @@ impl HostObject for Maker {
         let child = Maker {
             made: self.made.clone(),
             dropped: self.dropped.clone(),
+            class: self.class.clone(),
         };
-        Ok(Some(cx.object(child)))
+        Ok(Some(cx.instance(&self.class, child)))
     }
 }
 
@@ -154,7 +196,7 @@ fn gets_properties() {
     let context = runtime.new_context();
     runtime
         .enter(&context, |cx| {
-            let host = cx.object(Answers);
+            let host = object(cx, "Answers", Answers);
             cx.set_global("host", host)
         })
         .unwrap();
@@ -180,7 +222,7 @@ fn sets_properties() {
     let stored = store.0.clone();
     runtime
         .enter(&context, |cx| {
-            let store = cx.object(store);
+            let store = object(cx, "Store", store);
             cx.set_global("store", store)
         })
         .unwrap();
@@ -222,7 +264,7 @@ fn reads_names_of_any_length() {
     let stored = store.0.clone();
     runtime
         .enter(&context, |cx| {
-            let store = cx.object(store);
+            let store = object(cx, "Store", store);
             cx.set_global("store", store)
         })
         .unwrap();
@@ -254,13 +296,13 @@ fn lists_keys() {
     let context = runtime.new_context();
     runtime
         .enter(&context, |cx| {
-            let host = cx.object(Answers);
+            let host = object(cx, "Answers", Answers);
             cx.set_global("host", host)
         })
         .unwrap();
     runtime
         .enter(&context, |cx| {
-            let store = cx.object(Store::default());
+            let store = object(cx, "Store", Store::default());
             cx.set_global("store", store)
         })
         .unwrap();
@@ -289,13 +331,13 @@ fn throws_to_scripts() {
     let context = runtime.new_context();
     runtime
         .enter(&context, |cx| {
-            let host = cx.object(Answers);
+            let host = object(cx, "Answers", Answers);
             cx.set_global("host", host)
         })
         .unwrap();
     runtime
         .enter(&context, |cx| {
-            let store = cx.object(Store::default());
+            let store = object(cx, "Store", Store::default());
             cx.set_global("store", store)
         })
         .unwrap();
@@ -325,13 +367,9 @@ fn drops_unreachable_objects() {
     let dropped = Rc::new(Cell::new(0));
     let mut runtime = Runtime::new();
     let context = runtime.new_context();
-    let maker = Maker {
-        made: made.clone(),
-        dropped: dropped.clone(),
-    };
     runtime
         .enter(&context, |cx| {
-            let maker = cx.object(maker);
+            let maker = Maker::object(cx, &made, &dropped);
             cx.set_global("maker", maker)
         })
         .unwrap();
@@ -365,13 +403,9 @@ fn keeps_reachable_objects() {
     let dropped = Rc::new(Cell::new(0));
     let mut runtime = Runtime::new();
     let context = runtime.new_context();
-    let maker = Maker {
-        made: made.clone(),
-        dropped: dropped.clone(),
-    };
     runtime
         .enter(&context, |cx| {
-            let maker = cx.object(maker);
+            let maker = Maker::object(cx, &made, &dropped);
             cx.set_global("maker", maker)
         })
         .unwrap();
@@ -400,7 +434,7 @@ fn sets_globals_per_context() {
     let plugin = runtime.new_context();
     runtime
         .enter(&console, |cx| {
-            let host = cx.object(Answers);
+            let host = object(cx, "Answers", Answers);
             cx.set_global("host", host)
         })
         .unwrap();
@@ -427,7 +461,7 @@ fn sets_globals_per_context() {
     assert_eq!(
         runtime
             .enter(&plugin, |cx| {
-                let host = cx.object(Answers);
+                let host = object(cx, "Answers", Answers);
                 cx.set_global("host", host)
             })
             .unwrap_err(),
@@ -436,7 +470,7 @@ fn sets_globals_per_context() {
     runtime.enter(&console, |cx| cx.eval("host = 1")).unwrap();
     runtime
         .enter(&console, |cx| {
-            let host = cx.object(Answers);
+            let host = object(cx, "Answers", Answers);
             cx.set_global("host", host)
         })
         .unwrap();
@@ -456,13 +490,9 @@ fn drops_objects_with_the_runtime() {
     let dropped = Rc::new(Cell::new(0));
     let mut runtime = Runtime::new();
     let context = runtime.new_context();
-    let maker = Maker {
-        made: made.clone(),
-        dropped: dropped.clone(),
-    };
     runtime
         .enter(&context, |cx| {
-            let maker = cx.object(maker);
+            let maker = Maker::object(cx, &made, &dropped);
             cx.set_global("maker", maker)
         })
         .unwrap();
@@ -482,6 +512,8 @@ fn drops_objects_with_the_runtime() {
 struct Spawner {
     dropped: Arc<AtomicUsize>,
     elsewhere: Arc<AtomicUsize>,
+    /// The class of its children.
+    spawned: Class,
 }
 
 struct Spawned {
@@ -490,7 +522,9 @@ struct Spawned {
     elsewhere: Arc<AtomicUsize>,
 }
 
-impl HostObject for Spawner {
+impl HostInterceptor for Spawner {
+    const INTERCEPT_NAMED_GET: bool = true;
+
     fn get<'s>(
         &self,
         cx: &mut Scope<'s, '_>,
@@ -504,11 +538,9 @@ impl HostObject for Spawner {
             dropped: self.dropped.clone(),
             elsewhere: self.elsewhere.clone(),
         };
-        Ok(Some(cx.object(child)))
+        Ok(Some(cx.instance(&self.spawned, child)))
     }
 }
-
-impl HostObject for Spawned {}
 
 impl Drop for Spawned {
     fn drop(&mut self) {
@@ -528,13 +560,14 @@ fn drops_freed_objects_in_full_collections() {
     let elsewhere = Arc::new(AtomicUsize::new(0));
     let mut runtime = Runtime::new();
     let context = runtime.new_context();
-    let spawner = Spawner {
-        dropped: dropped.clone(),
-        elsewhere: elsewhere.clone(),
-    };
     runtime
         .enter(&context, |cx| {
-            let spawner = cx.object(spawner);
+            let spawner = Spawner {
+                dropped: dropped.clone(),
+                elsewhere: elsewhere.clone(),
+                spawned: cx.class::<Spawned>("Spawned", |_| {}),
+            };
+            let spawner = object(cx, "Spawner", spawner);
             cx.set_global("spawner", spawner)
         })
         .unwrap();
@@ -558,27 +591,22 @@ fn drops_freed_objects_in_full_collections() {
 /// A host object with nothing but a number, which Rust reads back.
 struct Tag(u32);
 
-impl HostObject for Tag {}
-
 /// Rust recognizes its host objects among the values a script passes it, by
 /// their types, and reads them; anything else isn't one.
 #[test]
 fn recognizes_host_objects() {
     let mut runtime = Runtime::new();
     let context = runtime.new_context();
-    let maker = Maker {
-        made: Rc::default(),
-        dropped: Rc::default(),
-    };
     runtime
         .enter(&context, |cx| {
-            let host = cx.object(Answers);
+            let host = object(cx, "Answers", Answers);
             cx.set_global("host", host)?;
-            let store = cx.object(Store::default());
+            let store = object(cx, "Store", Store::default());
             cx.set_global("store", store)?;
-            let maker = cx.object(maker);
+            let maker = Maker::object(cx, &Rc::default(), &Rc::default());
             cx.set_global("maker", maker)?;
-            let tag = cx.object(Tag(7));
+            let tag = cx.class::<Tag>("Tag", |_| {});
+            let tag = cx.instance(&tag, Tag(7));
             cx.set_global("tag", tag)?;
             let which = cx.function(|cx, args| {
                 let value = args.first().copied().unwrap_or_else(|| cx.undefined());
@@ -610,15 +638,16 @@ fn recognizes_host_objects() {
     assert_eq!(eval("which(Object.create(host))"), "none");
 }
 
-/// A host object's class is named for its type, and only Rust makes its
-/// objects.
+/// A host object's class has the name it was made with, and only Rust makes
+/// its objects.
 #[test]
 fn names_classes() {
     let mut runtime = Runtime::new();
     let context = runtime.new_context();
     runtime
         .enter(&context, |cx| {
-            let tag = cx.object(Tag(1));
+            let tag = cx.class::<Tag>("Tag", |_| {});
+            let tag = cx.instance(&tag, Tag(1));
             cx.set_global("tag", tag)
         })
         .unwrap();

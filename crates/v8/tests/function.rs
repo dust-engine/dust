@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use dust_v8::{Exception, HostObject, Key, Runtime, Scope, Value};
+use dust_v8::{Exception, HostInterceptor, Key, Runtime, Scope, Value};
 
 /// Counts its drops: a closure that holds one counts the closure's.
 struct Guard(Rc<Cell<usize>>);
@@ -24,7 +24,9 @@ struct Functions {
     dropped: Rc<Cell<usize>>,
 }
 
-impl HostObject for Functions {
+impl HostInterceptor for Functions {
+    const INTERCEPT_NAMED_GET: bool = true;
+
     fn get<'s>(
         &self,
         cx: &mut Scope<'s, '_>,
@@ -62,6 +64,12 @@ impl HostObject for Functions {
     }
 }
 
+/// `functions`, as a host object.
+fn functions<'s>(cx: &mut Scope<'s, '_>, functions: Functions) -> Value<'s> {
+    let class = cx.class_with_interceptors::<Functions>("Functions", |_| {});
+    cx.instance(&class, functions)
+}
+
 /// A script calls a function with arguments, and gets what it returns; it's
 /// an ordinary JavaScript function otherwise.
 #[test]
@@ -70,7 +78,7 @@ fn calls_with_arguments() {
     let context = runtime.new_context();
     runtime
         .enter(&context, |cx| {
-            let fns = cx.object(Functions::default());
+            let fns = functions(cx, Functions::default());
             cx.set_global("fns", fns)
         })
         .unwrap();
@@ -99,7 +107,7 @@ fn throws_to_scripts() {
     let context = runtime.new_context();
     runtime
         .enter(&context, |cx| {
-            let fns = cx.object(Functions::default());
+            let fns = functions(cx, Functions::default());
             cx.set_global("fns", fns)
         })
         .unwrap();
@@ -130,7 +138,7 @@ fn keeps_state() {
     let ticks = functions.ticks.clone();
     runtime
         .enter(&context, |cx| {
-            let fns = cx.object(functions);
+            let fns = self::functions(cx, functions);
             cx.set_global("fns", fns)
         })
         .unwrap();
@@ -152,7 +160,7 @@ fn drops_closures() {
     let dropped = functions.dropped.clone();
     runtime
         .enter(&context, |cx| {
-            let fns = cx.object(functions);
+            let fns = self::functions(cx, functions);
             cx.set_global("fns", fns)
         })
         .unwrap();
