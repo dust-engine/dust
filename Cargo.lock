@@ -2769,7 +2769,6 @@ dependencies = [
 name = "dust_v8"
 version = "0.1.0"
 dependencies = [
- "smallvec",
  "v8",
 ]
 

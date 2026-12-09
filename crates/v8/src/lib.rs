@@ -23,18 +23,18 @@
 
 mod host;
 
-use std::mem::ManuallyDrop;
 use std::sync::Once;
 
 use host::HostTemplates;
-pub use host::{Class, Error, HostInterceptor, Key, Members, Method, Primitive, Returns};
+pub use host::{
+    Arguments, Class, Error, HostInterceptor, Key, Members, Method, Primitive, Returns,
+};
 
 /// A JavaScript runtime, a V8 isolate: a heap, and the scripts that run in
 /// it, on the thread that made it. Its scripts run in [`Context`]s, which it
 /// makes.
 pub struct Runtime {
-    // Dropped in `Drop`.
-    isolate: ManuallyDrop<v8::OwnedIsolate>,
+    isolate: v8::OwnedIsolate,
 }
 
 /// A V8 context: a global scope in a [`Runtime`], with global variables of
@@ -42,8 +42,8 @@ pub struct Runtime {
 /// globals. It can be used only in the runtime that made it, while that
 /// runtime exists, but it can be dropped after it.
 pub struct Context {
-    // Dropped in `Drop`.
-    context: ManuallyDrop<v8::Global<v8::Context>>,
+    // Dropping a handle to a context whose isolate is gone does nothing.
+    context: v8::Global<v8::Context>,
 }
 
 impl Runtime {
@@ -59,17 +59,15 @@ impl Runtime {
         let mut isolate = v8::Isolate::new(v8::CreateParams::default());
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_slot(HostTemplates::default());
-        Runtime {
-            isolate: ManuallyDrop::new(isolate),
-        }
+        Runtime { isolate }
     }
 
     /// Makes a context, with only JavaScript's own globals.
     pub fn new_context(&mut self) -> Context {
-        v8::scope!(let scope, &mut *self.isolate);
+        v8::scope!(let scope, &mut self.isolate);
         let context = v8::Context::new(scope, Default::default());
         Context {
-            context: ManuallyDrop::new(v8::Global::new(scope, context)),
+            context: v8::Global::new(scope, context),
         }
     }
 
@@ -82,19 +80,10 @@ impl Runtime {
     where
         F: for<'s> FnOnce(&mut Scope<'s, '_>) -> R,
     {
-        let mut f = Some(f);
-        let mut result = None;
-        self.enter_erased(context, &mut |cx| {
-            result = Some((f.take().unwrap())(cx));
-        });
-        result.unwrap()
-    }
-
-    fn enter_erased(&mut self, context: &Context, f: &mut dyn for<'s> FnMut(&mut Scope<'s, '_>)) {
-        v8::scope!(let scope, &mut *self.isolate);
-        let context = v8::Local::new(scope, &*context.context);
+        v8::scope!(let scope, &mut self.isolate);
+        let context = v8::Local::new(scope, &context.context);
         let scope = &mut v8::ContextScope::new(scope, context);
-        f(Scope::wrap(scope));
+        f(Scope::wrap(scope))
     }
 
     /// Runs the tasks V8 has queued for the runtime's thread, which run only
@@ -117,25 +106,6 @@ impl Runtime {
 impl Default for Runtime {
     fn default() -> Runtime {
         Runtime::new()
-    }
-}
-
-// `Runtime` and `Context` drop their V8 handles by hand, so that the code that
-// destroys them is compiled here, in the dust_v8 dylib, not in whichever crate
-// drops them.
-
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        // SAFETY: it's not used again.
-        unsafe { ManuallyDrop::drop(&mut self.isolate) };
-    }
-}
-
-impl Drop for Context {
-    fn drop(&mut self) {
-        // SAFETY: it's not used again. Dropping a handle to a context whose
-        // isolate is gone does nothing.
-        unsafe { ManuallyDrop::drop(&mut self.context) };
     }
 }
 

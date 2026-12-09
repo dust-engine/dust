@@ -1,6 +1,6 @@
 //! Rust reading the objects and arrays scripts pass it.
 
-use dust_v8::{Context, Exception, HostInterceptor, Key, Runtime, Scope, Value};
+use dust_v8::{Arguments, Context, Exception, HostInterceptor, Key, Runtime, Scope, Value};
 
 /// `value`, as Rust reads it: arrays and objects field by field.
 fn describe<'s>(cx: &mut Scope<'s, '_>, value: Value<'s>) -> Result<String, Exception<'s>> {
@@ -35,9 +35,9 @@ fn describe<'s>(cx: &mut Scope<'s, '_>, value: Value<'s>) -> Result<String, Exce
     })
 }
 
-/// The argument at `index`, or `undefined`.
-fn argument<'s>(cx: &mut Scope<'s, '_>, args: &[Value<'s>], index: usize) -> Value<'s> {
-    args.get(index).copied().unwrap_or_else(|| cx.undefined())
+/// The next argument, or `undefined`.
+fn argument<'s>(cx: &mut Scope<'s, '_>, args: &mut Arguments<'s>) -> Value<'s> {
+    args.next().unwrap_or_else(|| cx.undefined())
 }
 
 /// Returns `answer`, which it lists.
@@ -67,35 +67,35 @@ fn runtime() -> (Runtime, Context) {
     let context = runtime.new_context();
     runtime
         .enter(&context, |cx| {
-            let describe = cx.function(|cx, args| {
-                let value = argument(cx, args, 0);
+            let describe = cx.function(|cx, mut args| {
+                let value = argument(cx, &mut args);
                 let text = describe(cx, value)?;
                 cx.string(&text)
             });
             cx.set_global("describe", describe)?;
-            let get = cx.function(|cx, args| {
-                let object = argument(cx, args, 0)
+            let get = cx.function(|cx, mut args| {
+                let object = argument(cx, &mut args)
                     .as_object()
                     .ok_or_else(|| cx.type_error("not an object"))?;
-                let key = argument(cx, args, 1)
+                let key = argument(cx, &mut args)
                     .as_string(cx)
                     .ok_or_else(|| cx.type_error("not a key"))?;
                 object.get(cx, &key)
             });
             cx.set_global("get", get)?;
-            let at = cx.function(|cx, args| {
-                let array = argument(cx, args, 0)
+            let at = cx.function(|cx, mut args| {
+                let array = argument(cx, &mut args)
                     .as_array()
                     .ok_or_else(|| cx.type_error("not an array"))?;
-                let index = argument(cx, args, 1)
+                let index = argument(cx, &mut args)
                     .as_number()
                     .ok_or_else(|| cx.type_error("not an index"))?;
                 array.get(cx, index as u32)
             });
             cx.set_global("at", at)?;
             // Reads `a`, and ignores what reading it throws.
-            let get_or = cx.function(|cx, args| {
-                let object = argument(cx, args, 0)
+            let get_or = cx.function(|cx, mut args| {
+                let object = argument(cx, &mut args)
                     .as_object()
                     .ok_or_else(|| cx.type_error("not an object"))?;
                 match object.get(cx, "a") {
@@ -104,8 +104,8 @@ fn runtime() -> (Runtime, Context) {
                 }
             });
             cx.set_global("getOr", get_or)?;
-            let kind = cx.function(|cx, args| {
-                let value = argument(cx, args, 0);
+            let kind = cx.function(|cx, mut args| {
+                let value = argument(cx, &mut args);
                 let kind = if value.as_array().is_some() {
                     "array"
                 } else if value.as_object().is_some() {

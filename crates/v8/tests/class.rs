@@ -60,8 +60,8 @@ impl Point {
         members.method("uint", |_: &Point, value: u32| value);
         members.method("float", |_: &Point, value: f32| value);
         members.method("bool", |_: &Point, value: bool| value);
-        members.js_method("plus", |point, cx, args| {
-            let Some(other) = args.first().and_then(|other| other.as_host::<Point>(cx)) else {
+        members.js_method("plus", |point, cx, mut args| {
+            let Some(other) = args.next().and_then(|other| other.as_host::<Point>(cx)) else {
                 return Err(cx.type_error("not a point"));
             };
             let sum = Point::new(

@@ -8,16 +8,10 @@
 //! interceptors it asks for ([`Scope::class_with_interceptors`]), through
 //! which V8 calls its methods for the other properties.
 //!
-//! V8 calls generic functions here, monomorphized for the type: the
-//! interceptors, and each member's callbacks, generic over its closure's type.
-//! Being generic, they're compiled in the crate that uses the type, so they
-//! call V8 only through functions compiled here; and as each such call goes
-//! through a stub and can't be inlined, each callback makes one: to
-//! one function here for its kind of callback ([`slow_member`],
-//! [`slow_typed`], `slow_function`, and the interceptors' `intercept_get`,
-//! `intercept_set` and `intercept_keys`, in [`HostType::of`]), which opens the callback's scope, reads V8's
-//! arguments, calls back into the generic code once, through a `dyn FnMut`,
-//! and sets the return value.
+//! V8 calls each member, interceptor and function through a callback generic
+//! over the type or closure it calls, which rusty_v8 wraps (`v8::MapFnTo`):
+//! the wrapper opens the callback's scope, and the callback reads V8's
+//! arguments, calls the Rust code, and sets the return value.
 //!
 //! A member whose arguments and result are primitives (booleans and numbers)
 //! also has a fast callback, which V8 calls directly from optimized code, as a
@@ -40,13 +34,15 @@
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::ffi::{CStr, c_void};
+use std::iter::FusedIterator;
 use std::marker::PhantomData;
-use std::mem::{self, ManuallyDrop, MaybeUninit};
+use std::mem::{self, MaybeUninit};
+use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::ptr::NonNull;
 
-use smallvec::SmallVec;
+use v8::MapFnTo;
 use v8::fast_api::{
     CFunction, CFunctionInfo, CTypeInfo, FastApiCallbackOptions, Int64Representation, Type,
 };
@@ -210,22 +206,25 @@ impl<T: 'static> Members<T> {
     where
         F: for<'s> Fn(&T, &mut Scope<'s, '_>) -> Result<Value<'s>, Exception<'s>> + 'static,
     {
-        unsafe extern "C" fn call<T: 'static, F>(info: *const v8::FunctionCallbackInfo)
-        where
-            F: for<'s> Fn(&T, &mut Scope<'s, '_>) -> Result<Value<'s>, Exception<'s>> + 'static,
+        fn call<'s, T: 'static, F>(
+            scope: &mut v8::PinScope<'s, '_>,
+            args: v8::FunctionCallbackArguments<'s>,
+            mut rv: v8::ReturnValue<'s, v8::Value>,
+        ) where
+            F: for<'a> Fn(&T, &mut Scope<'a, '_>) -> Result<Value<'a>, Exception<'a>> + 'static,
         {
-            let data = !JSWrappedObject::needs_no_storage::<F>();
+            let cx = Scope::wrap(scope);
             // SAFETY: V8 calls it only as the getter of an object of `T`'s
             // class, whose data wraps `F` if it needs storage.
-            unsafe {
-                slow_member(info, data, &mut |cx, this, data, _| {
-                    let (this, f) = member::<T, F>(this, data);
-                    f(this, cx).into()
-                })
-            }
+            let (this, f) = unsafe { member::<T, F>(&mut cx.0, args.this(), args.data()) };
+            cx.callback(|cx| {
+                rv.set(f(this, cx)?.0);
+                Ok(())
+            });
         }
 
-        let member = Member::new(name, MemberKind::Getter, call::<T, F>, &[], 0, get);
+        let call = call::<T, F>.map_fn_to();
+        let member = Member::new(name, MemberKind::Getter, call, &[], 0, get);
         self.list.members.push(member);
     }
 
@@ -235,29 +234,24 @@ impl<T: 'static> Members<T> {
     where
         F: for<'s> Fn(&T, &mut Scope<'s, '_>, Value<'s>) -> Result<(), Exception<'s>> + 'static,
     {
-        unsafe extern "C" fn call<T: 'static, F>(info: *const v8::FunctionCallbackInfo)
-        where
-            F: for<'s> Fn(&T, &mut Scope<'s, '_>, Value<'s>) -> Result<(), Exception<'s>> + 'static,
+        fn call<'s, T: 'static, F>(
+            scope: &mut v8::PinScope<'s, '_>,
+            args: v8::FunctionCallbackArguments<'s>,
+            _: v8::ReturnValue<'s, v8::Value>,
+        ) where
+            F: for<'a> Fn(&T, &mut Scope<'a, '_>, Value<'a>) -> Result<(), Exception<'a>> + 'static,
         {
-            let data = !JSWrappedObject::needs_no_storage::<F>();
+            let cx = Scope::wrap(scope);
             // SAFETY: V8 calls it only as the setter of an object of `T`'s
             // class, whose data wraps `F` if it needs storage.
-            unsafe {
-                slow_member(info, data, &mut |cx, this, data, args| {
-                    let (this, f) = member::<T, F>(this, data);
-                    let value = match args.first() {
-                        Some(&value) => value,
-                        None => cx.undefined(),
-                    };
-                    match f(this, cx, value) {
-                        Ok(()) => Returned::Nothing,
-                        Err(exception) => Returned::Exception(exception),
-                    }
-                })
-            }
+            let (this, f) = unsafe { member::<T, F>(&mut cx.0, args.this(), args.data()) };
+            // `undefined` if it's called without one.
+            let value = Value(args.get(0));
+            cx.callback(|cx| f(this, cx, value));
         }
 
-        let member = Member::new(name, MemberKind::Setter, call::<T, F>, &[], 1, set);
+        let call = call::<T, F>.map_fn_to();
+        let member = Member::new(name, MemberKind::Setter, call, &[], 1, set);
         self.list.members.push(member);
     }
 
@@ -265,26 +259,33 @@ impl<T: 'static> Members<T> {
     /// called with, and returns what it returns, or throws what it throws.
     pub fn js_method<F>(&mut self, name: &str, method: F)
     where
-        F: for<'s> Fn(&T, &mut Scope<'s, '_>, &[Value<'s>]) -> Result<Value<'s>, Exception<'s>>
+        F: for<'s> Fn(&T, &mut Scope<'s, '_>, Arguments<'s>) -> Result<Value<'s>, Exception<'s>>
             + 'static,
     {
-        unsafe extern "C" fn call<T: 'static, F>(info: *const v8::FunctionCallbackInfo)
-        where
-            F: for<'s> Fn(&T, &mut Scope<'s, '_>, &[Value<'s>]) -> Result<Value<'s>, Exception<'s>>
+        fn call<'s, T: 'static, F>(
+            scope: &mut v8::PinScope<'s, '_>,
+            args: v8::FunctionCallbackArguments<'s>,
+            mut rv: v8::ReturnValue<'s, v8::Value>,
+        ) where
+            F: for<'a> Fn(
+                    &T,
+                    &mut Scope<'a, '_>,
+                    Arguments<'a>,
+                ) -> Result<Value<'a>, Exception<'a>>
                 + 'static,
         {
-            let data = !JSWrappedObject::needs_no_storage::<F>();
+            let cx = Scope::wrap(scope);
             // SAFETY: V8 calls it only as a method of an object of `T`'s
             // class, whose data wraps `F` if it needs storage.
-            unsafe {
-                slow_member(info, data, &mut |cx, this, data, args| {
-                    let (this, f) = member::<T, F>(this, data);
-                    f(this, cx, args).into()
-                })
-            }
+            let (this, f) = unsafe { member::<T, F>(&mut cx.0, args.this(), args.data()) };
+            cx.callback(|cx| {
+                rv.set(f(this, cx, Arguments::new(args))?.0);
+                Ok(())
+            });
         }
 
-        let member = Member::new(name, MemberKind::Method, call::<T, F>, &[], 0, method);
+        let call = call::<T, F>.map_fn_to();
+        let member = Member::new(name, MemberKind::Method, call, &[], 0, method);
         self.list.members.push(member);
     }
 }
@@ -372,16 +373,14 @@ mod sealed {
         /// Its type, as V8 describes a fast callback's types.
         const TYPE: CTypeInfo;
 
-        /// It, as a slow callback returns it.
-        fn returned<'s>(self) -> Returned<'s>;
+        /// Sets it as a slow callback's return value.
+        fn set(self, rv: &mut v8::ReturnValue<v8::Value>);
     }
 
     pub trait Primitive: Output {
-        /// Its type, which [`slow_typed`] converts an argument to.
-        const KIND: Kind;
-
-        /// It, from the argument [`slow_typed`] converted to it.
-        fn from_converted(converted: Converted) -> Self;
+        /// `value`, converted as V8 converts a fast call's argument, or
+        /// `None` if converting it threw.
+        fn convert(cx: &mut Scope, value: v8::Local<v8::Value>) -> Option<Self>;
     }
 
     pub trait Returns: 'static {
@@ -414,116 +413,48 @@ mod sealed {
         Setter,
         Method,
     }
-
-    /// The type of a [`Primitive`], which [`slow_typed`] converts an argument
-    /// to.
-    #[derive(Clone, Copy)]
-    pub enum Kind {
-        Bool,
-        Int32,
-        Uint32,
-        Float32,
-        Float64,
-    }
-
-    /// An argument [`slow_typed`] converted to a [`Primitive`].
-    #[derive(Clone, Copy)]
-    pub enum Converted {
-        Bool(bool),
-        Int32(i32),
-        Uint32(u32),
-        Float32(f32),
-        Float64(f64),
-    }
-
-    /// What a slow callback's closure returns, for [`finish`] to set as the
-    /// call's return value, or to throw.
-    pub enum Returned<'s> {
-        Value(Value<'s>),
-        Bool(bool),
-        Int32(i32),
-        Uint32(u32),
-        Number(f64),
-        /// `undefined`.
-        Nothing,
-        Exception(Exception<'s>),
-        Error(Error),
-    }
 }
 
-use sealed::{Converted, Kind, Member, MemberKind, Returned};
-
-impl<'s> From<Result<Value<'s>, Exception<'s>>> for Returned<'s> {
-    #[inline]
-    fn from(result: Result<Value<'s>, Exception<'s>>) -> Returned<'s> {
-        match result {
-            Ok(value) => Returned::Value(value),
-            Err(exception) => Returned::Exception(exception),
-        }
-    }
-}
-
-impl Kind {
-    /// `value`, converted as V8 converts it for a fast call, or `None` if
-    /// converting it threw.
-    fn convert<'s>(self, cx: &mut Scope<'s, '_>, value: Value<'s>) -> Option<Converted> {
-        let (value, scope) = (value.0, &cx.0);
-        Some(match self {
-            Kind::Bool => Converted::Bool(value.boolean_value(scope)),
-            Kind::Int32 => Converted::Int32(value.int32_value(scope)?),
-            Kind::Uint32 => Converted::Uint32(value.uint32_value(scope)?),
-            Kind::Float32 => Converted::Float32(value.number_value(scope)? as f32),
-            Kind::Float64 => Converted::Float64(value.number_value(scope)?),
-        })
-    }
-}
+use sealed::{Member, MemberKind};
 
 impl sealed::Output for () {
     const TYPE: CTypeInfo = Type::Void.as_info();
 
     #[inline]
-    fn returned<'s>(self) -> Returned<'s> {
-        Returned::Nothing
-    }
+    fn set(self, _: &mut v8::ReturnValue<v8::Value>) {}
 }
 
 /// Implements [`Primitive`] for each type, given its name in V8's fast call
-/// types, [`Kind`] and [`Converted`], and in [`Returned`]. Their methods are
-/// `#[inline]`, as they don't call V8, so that the generic callbacks that call
-/// them don't call into this crate to.
+/// types, the `ReturnValue` method a slow callback returns it with, and how
+/// V8 converts a fast call's argument to it.
 macro_rules! primitive {
-    ($($type:ty: $kind:ident, $returned:ident;)*) => {$(
+    ($($type:ty: $kind:ident, $set:ident, |$cx:ident, $value:ident| $convert:expr;)*) => {$(
         impl Primitive for $type {}
 
         impl sealed::Output for $type {
             const TYPE: CTypeInfo = Type::$kind.as_info();
 
             #[inline]
-            fn returned<'s>(self) -> Returned<'s> {
-                Returned::$returned(self.into())
+            fn set(self, rv: &mut v8::ReturnValue<v8::Value>) {
+                rv.$set(self.into());
             }
         }
 
         impl sealed::Primitive for $type {
-            const KIND: Kind = Kind::$kind;
-
             #[inline]
-            fn from_converted(converted: Converted) -> Self {
-                match converted {
-                    Converted::$kind(value) => value,
-                    _ => unreachable!("converted to its kind"),
-                }
+            fn convert($cx: &mut Scope, $value: v8::Local<v8::Value>) -> Option<Self> {
+                $convert
             }
         }
     )*};
 }
 
 primitive! {
-    bool: Bool, Bool;
-    i32: Int32, Int32;
-    u32: Uint32, Uint32;
-    f32: Float32, Number;
-    f64: Float64, Number;
+    bool: Bool, set_bool, |cx, value| Some(value.boolean_value(&cx.0));
+    i32: Int32, set_int32, |cx, value| value.int32_value(&cx.0);
+    u32: Uint32, set_uint32, |cx, value| value.uint32_value(&cx.0);
+    f32: Float32, set_double, |cx, value| value.number_value(&cx.0).map(|value| value as f32);
+    f64: Float64, set_double, |cx, value| value.number_value(&cx.0);
 }
 
 impl<R: sealed::Output> sealed::Returns for R {
@@ -554,36 +485,42 @@ macro_rules! method {
             $($type: Primitive,)*
         {
             fn member(self, name: &str, kind: MemberKind) -> Member {
-                // SAFETY (both): V8 calls them only as members of `T`'s
-                // class, whose data wraps `F` if it needs storage, with these
-                // arguments.
-                unsafe extern "C" fn slow<T: 'static, F, R, $($type),*>(
-                    info: *const v8::FunctionCallbackInfo,
+                #[allow(unused_mut, unused_variables, unused_assignments)]
+                fn slow<'s, T: 'static, F, R, $($type),*>(
+                    scope: &mut v8::PinScope<'s, '_>,
+                    args: v8::FunctionCallbackArguments<'s>,
+                    mut rv: v8::ReturnValue<'s, v8::Value>,
                 ) where
                     F: Fn(&T, $($type),*) -> R + 'static,
                     R: Returns,
                     $($type: Primitive,)*
                 {
-                    let data = !JSWrappedObject::needs_no_storage::<F>();
-                    let kinds = Callbacks::<T, F, R, $($type),*>::KINDS;
-                    unsafe {
-                        slow_typed(info, data, kinds, &mut |this, data, converted| {
-                            let (this, f) = member::<T, F>(this, data);
-                            #[allow(unused_mut, unused_variables)]
-                            let mut converted = converted.iter().copied();
-                            $(
-                                let $arg = <$type as sealed::Primitive>::from_converted(
-                                    converted.next().unwrap(),
-                                );
-                            )*
-                            match sealed::Returns::into_result(f(this, $($arg),*)) {
-                                Ok(value) => sealed::Output::returned(value),
-                                Err(error) => Returned::Error(error),
-                            }
-                        })
-                    }
+                    let cx = Scope::wrap(scope);
+                    // SAFETY: V8 calls it only as a member of `T`'s class,
+                    // whose data wraps `F` if it needs storage.
+                    let (this, f) = unsafe { member::<T, F>(&mut cx.0, args.this(), args.data()) };
+                    let mut index = 0;
+                    $(
+                        // V8 has thrown if converting the argument threw.
+                        let Some($arg) = <$type as sealed::Primitive>::convert(cx, args.get(index))
+                        else {
+                            return;
+                        };
+                        index += 1;
+                    )*
+                    cx.callback(|cx| match sealed::Returns::into_result(f(this, $($arg),*)) {
+                        Ok(value) => {
+                            sealed::Output::set(value, &mut rv);
+                            Ok(())
+                        }
+                        Err(error) => Err(error.to_exception(cx)),
+                    });
                 }
 
+                /// # Safety
+                ///
+                /// V8 calls it only as a member of `T`'s class, whose data
+                /// wraps `F` if it needs storage, with these arguments.
                 unsafe extern "C" fn fast<T: 'static, F, R, $($type),*>(
                     receiver: v8::Local<v8::Object>,
                     $($arg: $type,)*
@@ -594,18 +531,19 @@ macro_rules! method {
                     R: Returns,
                     $($type: Primitive,)*
                 {
-                    let needs_data = !JSWrappedObject::needs_no_storage::<F>();
-                    let (this, data) = unsafe { fast_values(receiver, options, needs_data) };
+                    // SAFETY: the caller's.
                     let (this, f) = unsafe {
-                        (this.cast::<T>().as_ref(), JSWrappedObject::closure::<F>(|| data))
+                        let options = &mut *options;
+                        let data = options.data;
+                        member::<T, F>(options.isolate_unchecked_mut(), receiver, data)
                     };
+                    // SAFETY: the caller's.
                     unsafe { return_fast(options, || f(this, $($arg),*)) }
                 }
 
-                /// The types the slow callback converts the arguments to, and
-                /// the fast callback and its type information, which V8 keeps
-                /// for as long as the class exists: `'static`, as references
-                /// in constants are.
+                /// The fast callback and its type information, which V8
+                /// keeps for as long as the class exists: `'static`, as
+                /// references in constants are.
                 struct Callbacks<T, F, R, $($type),*>(PhantomData<fn(&T, F, R, $($type),*)>);
 
                 impl<T: 'static, F, R, $($type),*> Callbacks<T, F, R, $($type),*>
@@ -614,7 +552,6 @@ macro_rules! method {
                     R: Returns,
                     $($type: Primitive,)*
                 {
-                    const KINDS: &'static [Kind] = &[$(<$type as sealed::Primitive>::KIND),*];
                     const INFO: CFunctionInfo = CFunctionInfo::new(
                         <<R as sealed::Returns>::Ok as sealed::Output>::TYPE,
                         &[
@@ -631,8 +568,9 @@ macro_rules! method {
                 }
 
                 let length = <[&str]>::len(&[$(stringify!($arg)),*]) as i32;
+                let call = slow::<T, F, R, $($type),*>.map_fn_to();
                 let fast = Callbacks::<T, F, R, $($type),*>::FUNCTIONS;
-                Member::new(name, kind, slow::<T, F, R, $($type),*>, fast, length, self)
+                Member::new(name, kind, call, fast, length, self)
             }
         }
     };
@@ -669,39 +607,86 @@ unsafe fn return_fast<R: Returns>(
     R::Ok::default()
 }
 
-/// The Rust values in the wrappables of a fast call's receiver and, if
-/// `data`, of its data, else a dangling pointer: from one call into this
-/// crate.
+/// A member's receiver, a `T`, and closure, an `F`, given the call's
+/// receiver and data.
 ///
 /// # Safety
 ///
-/// `options` must be what V8 passed the fast call that's running, of a
-/// member, whose signature has V8 check that `receiver` is an object of the
-/// member's class: a wrapper, which stays alive while the call runs; and
-/// whose data, if `data`, is an object that wraps its closure's wrappable,
-/// which lives as long as the member.
-unsafe fn fast_values(
-    receiver: v8::Local<v8::Object>,
-    options: *mut FastApiCallbackOptions,
-    data: bool,
-) -> (NonNull<()>, NonNull<()>) {
+/// `this` must be the receiver of a call to a member of `T`'s class, whose
+/// signature has V8 check that it's an object of the class, and `data` the
+/// member's data, which wraps its closure if `F` needs storage; both must
+/// live for `'a`.
+unsafe fn member<'a, T: 'static, F>(
+    isolate: &mut v8::Isolate,
+    this: v8::Local<v8::Object>,
+    data: v8::Local<v8::Value>,
+) -> (&'a T, &'a F) {
     // SAFETY: the caller's.
-    let options = unsafe { &mut *options };
-    let data = data.then(|| v8::Local::<v8::Object>::try_from(options.data).unwrap());
+    let this = unsafe { JSWrappedObject::unwrapping(isolate, this) }
+        .expect("a member's receiver wraps a wrappable");
     // SAFETY: the caller's.
-    let isolate = unsafe { options.isolate_unchecked_mut() };
-    // SAFETY: the caller's.
-    let receiver = unsafe { JSWrappedObject::unwrapping(isolate, receiver) };
-    let receiver = receiver
-        .expect("a member's receiver wraps a wrappable")
-        .value;
-    let data = data.map_or(NonNull::dangling(), |data| {
-        // SAFETY: the caller's.
-        let data = unsafe { JSWrappedObject::unwrapping(isolate, data) };
-        data.expect("a member's data wraps a wrappable").value
-    });
-    (receiver, data)
+    unsafe {
+        (
+            this.value.cast::<T>().as_ref(),
+            JSWrappedObject::closure(isolate, data),
+        )
+    }
 }
+
+/// The arguments a function or method ([`Scope::function`],
+/// [`Members::js_method`]) is called with, in order. A script can pass fewer
+/// arguments than the function reads: its own code reads the missing ones as
+/// `undefined`, as `next().unwrap_or_else(|| cx.undefined())` does.
+pub struct Arguments<'s> {
+    args: v8::FunctionCallbackArguments<'s>,
+    /// The indices of the arguments not yet taken.
+    indices: Range<i32>,
+}
+
+impl<'s> Arguments<'s> {
+    fn new(args: v8::FunctionCallbackArguments<'s>) -> Self {
+        let indices = 0..args.length();
+        Self { args, indices }
+    }
+}
+
+impl<'s> Iterator for Arguments<'s> {
+    type Item = Value<'s>;
+
+    fn next(&mut self) -> Option<Value<'s>> {
+        self.indices.next().map(|i| Value(self.args.get(i)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.indices.size_hint()
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Value<'s>> {
+        self.indices.nth(n).map(|i| Value(self.args.get(i)))
+    }
+
+    fn last(mut self) -> Option<Value<'s>> {
+        self.next_back()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+}
+
+impl<'s> DoubleEndedIterator for Arguments<'s> {
+    fn next_back(&mut self) -> Option<Value<'s>> {
+        self.indices.next_back().map(|i| Value(self.args.get(i)))
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Value<'s>> {
+        self.indices.nth_back(n).map(|i| Value(self.args.get(i)))
+    }
+}
+
+impl ExactSizeIterator for Arguments<'_> {}
+
+impl FusedIterator for Arguments<'_> {}
 
 /// A class's members, as [`Members`] collects them.
 #[derive(Default)]
@@ -750,29 +735,10 @@ impl Member {
 /// while one of them runs, so state that changes lives in a `Cell` or
 /// `RefCell`.
 pub struct Class {
-    // Dropped in `Drop`.
-    template: ManuallyDrop<v8::Global<v8::FunctionTemplate>>,
+    template: v8::Global<v8::FunctionTemplate>,
     /// The type of its objects' Rust values, which its members and
     /// interceptors take.
     type_id: TypeId,
-}
-
-impl Drop for Class {
-    fn drop(&mut self) {
-        // SAFETY: it's not used again.
-        unsafe { drop_class(&mut self.template) };
-    }
-}
-
-/// Drops a class's template, in this crate, as `v8::Global`'s `Drop` calls
-/// V8. Dropping a handle whose isolate is gone does nothing.
-///
-/// # Safety
-///
-/// `template` mustn't be used again.
-unsafe fn drop_class(template: &mut ManuallyDrop<v8::Global<v8::FunctionTemplate>>) {
-    // SAFETY: the caller's.
-    unsafe { ManuallyDrop::drop(template) };
 }
 
 impl<'s> Scope<'s, '_> {
@@ -785,9 +751,230 @@ impl<'s> Scope<'s, '_> {
         name: &str,
         declare: impl FnOnce(&mut Members<T>),
     ) -> Class {
+        // The interceptors, each of which calls one of `T`'s methods, for
+        // `T`'s classes' objects, which are their holders.
+
+        fn named_get<'s, T: HostInterceptor>(
+            scope: &mut v8::PinScope<'s, '_>,
+            key: v8::Local<'s, v8::Name>,
+            args: v8::PropertyCallbackArguments<'s>,
+            rv: v8::ReturnValue<v8::Value>,
+        ) -> v8::Intercepted {
+            let mut buffer = [MaybeUninit::uninit(); NAME_BUFFER];
+            let cx = Scope::wrap(scope);
+            match property_name(cx, key, &mut buffer) {
+                Some(name) => get::<T>(cx, &args, Key::Name(&name), rv),
+                None => v8::Intercepted::kNo,
+            }
+        }
+
+        fn indexed_get<'s, T: HostInterceptor>(
+            scope: &mut v8::PinScope<'s, '_>,
+            index: u32,
+            args: v8::PropertyCallbackArguments<'s>,
+            rv: v8::ReturnValue<v8::Value>,
+        ) -> v8::Intercepted {
+            get::<T>(Scope::wrap(scope), &args, Key::Index(index), rv)
+        }
+
+        /// Calls [`HostInterceptor::get`] for `key`, and sets the call's
+        /// return value to what it gets, or throws what it throws, or an
+        /// `Error` if it panics.
+        fn get<'s, T: HostInterceptor>(
+            cx: &mut Scope<'s, '_>,
+            args: &v8::PropertyCallbackArguments<'s>,
+            key: Key,
+            mut rv: v8::ReturnValue<v8::Value>,
+        ) -> v8::Intercepted {
+            // SAFETY: V8 calls the interceptors only for objects of `T`'s
+            // classes.
+            let holder = unsafe { holder::<T>(cx, args) };
+            match cx.catch(|cx| holder.get(cx, key)) {
+                Ok(Some(value)) => {
+                    rv.set(value.0);
+                    v8::Intercepted::kYes
+                }
+                Ok(None) => v8::Intercepted::kNo,
+                Err(exception) => {
+                    cx.0.throw_exception(exception.0);
+                    v8::Intercepted::kYes
+                }
+            }
+        }
+
+        fn named_set<'s, T: HostInterceptor>(
+            scope: &mut v8::PinScope<'s, '_>,
+            key: v8::Local<'s, v8::Name>,
+            value: v8::Local<'s, v8::Value>,
+            args: v8::PropertyCallbackArguments<'s>,
+            rv: v8::ReturnValue<v8::Boolean>,
+        ) -> v8::Intercepted {
+            let mut buffer = [MaybeUninit::uninit(); NAME_BUFFER];
+            let cx = Scope::wrap(scope);
+            match property_name(cx, key, &mut buffer) {
+                Some(name) => set::<T>(cx, &args, Key::Name(&name), Value(value), rv),
+                None => v8::Intercepted::kNo,
+            }
+        }
+
+        fn indexed_set<'s, T: HostInterceptor>(
+            scope: &mut v8::PinScope<'s, '_>,
+            index: u32,
+            value: v8::Local<'s, v8::Value>,
+            args: v8::PropertyCallbackArguments<'s>,
+            rv: v8::ReturnValue<v8::Boolean>,
+        ) -> v8::Intercepted {
+            let cx = Scope::wrap(scope);
+            set::<T>(cx, &args, Key::Index(index), Value(value), rv)
+        }
+
+        /// Calls [`HostInterceptor::set`] for `key` and `value`, and tells V8
+        /// whether it set the property, or throws what it throws, or an
+        /// `Error` if it panics.
+        fn set<'s, T: HostInterceptor>(
+            cx: &mut Scope<'s, '_>,
+            args: &v8::PropertyCallbackArguments<'s>,
+            key: Key,
+            value: Value<'s>,
+            mut rv: v8::ReturnValue<v8::Boolean>,
+        ) -> v8::Intercepted {
+            // SAFETY: as in `get`.
+            let holder = unsafe { holder::<T>(cx, args) };
+            match cx.catch(|cx| holder.set(cx, key, value)) {
+                Ok(true) => {
+                    rv.set_bool(true);
+                    v8::Intercepted::kYes
+                }
+                Ok(false) => v8::Intercepted::kNo,
+                Err(exception) => {
+                    cx.0.throw_exception(exception.0);
+                    v8::Intercepted::kYes
+                }
+            }
+        }
+
+        fn named_keys<'s, T: HostInterceptor>(
+            scope: &mut v8::PinScope<'s, '_>,
+            args: v8::PropertyCallbackArguments<'s>,
+            rv: v8::ReturnValue<v8::Array>,
+        ) {
+            keys::<T>(Scope::wrap(scope), &args, false, rv);
+        }
+
+        fn indexed_keys<'s, T: HostInterceptor>(
+            scope: &mut v8::PinScope<'s, '_>,
+            args: v8::PropertyCallbackArguments<'s>,
+            rv: v8::ReturnValue<v8::Array>,
+        ) {
+            keys::<T>(Scope::wrap(scope), &args, true, rv);
+        }
+
+        /// Calls [`HostInterceptor::keys`], and sets the call's return value
+        /// to the keys it lists that are array indices if `indices`, else to
+        /// the others; or throws what it throws, or an `Error` if it panics.
+        fn keys<'s, T: HostInterceptor>(
+            cx: &mut Scope<'s, '_>,
+            args: &v8::PropertyCallbackArguments<'s>,
+            indices: bool,
+            mut rv: v8::ReturnValue<v8::Array>,
+        ) {
+            /// The index `key` is, if it's an array index, which V8 passes to
+            /// the indexed interceptors, rather than the named ones.
+            fn array_index(key: &str) -> Option<u32> {
+                let index: u32 = key.parse().ok()?;
+                (index != u32::MAX && index.to_string() == key).then_some(index)
+            }
+
+            // SAFETY: as in `get`.
+            let holder = unsafe { holder::<T>(cx, args) };
+            let keys = match cx.catch(|cx| holder.keys(cx)) {
+                Ok(keys) => keys,
+                Err(exception) => {
+                    cx.0.throw_exception(exception.0);
+                    return;
+                }
+            };
+            let scope = &cx.0;
+            let keys: Vec<v8::Local<v8::Value>> = keys
+                .iter()
+                .filter_map(|key| match (indices, array_index(key)) {
+                    (true, Some(index)) => {
+                        Some(v8::Integer::new_from_unsigned(scope, index).into())
+                    }
+                    (false, None) => v8::String::new(scope, key).map(Into::into),
+                    _ => None,
+                })
+                .collect();
+            rv.set(v8::Array::new_with_elements(scope, &keys));
+        }
+
+        /// The `T` of the host object an interceptor was called for.
+        ///
+        /// # Safety
+        ///
+        /// `args` must be those of a call to an interceptor of a class of
+        /// `T`s.
+        unsafe fn holder<'a, T: 'static>(
+            cx: &mut Scope,
+            args: &v8::PropertyCallbackArguments,
+        ) -> &'a T {
+            // SAFETY: the holder, an object of the class, wraps a `T`, and
+            // stays alive while the interceptor runs.
+            unsafe {
+                let wrappable = JSWrappedObject::unwrapping(&mut cx.0, args.holder());
+                let wrappable = wrappable.expect("a host object wraps a wrappable");
+                wrappable.value.cast::<T>().as_ref()
+            }
+        }
+
+        /// The name of the property an interceptor was called for, if it's a
+        /// string: in `buffer` if it fits, as most do, or else allocated.
+        /// Symbols aren't intercepted (`ONLY_INTERCEPT_STRINGS`).
+        fn property_name<'a>(
+            cx: &mut Scope,
+            key: v8::Local<v8::Name>,
+            buffer: &'a mut [MaybeUninit<u8>; NAME_BUFFER],
+        ) -> Option<Cow<'a, str>> {
+            let key = v8::Local::<v8::String>::try_from(key).ok()?;
+            Some(key.to_rust_cow_lossy(&mut cx.0, buffer))
+        }
+
         let mut members = Members::new();
         declare(&mut members);
-        self.class_inner(name, TypeId::of::<T>(), Some(HostType::of::<T>()), members.list)
+        let class = self.template(name, members.list);
+        let scope = &mut self.0;
+        let instance = class.instance_template(scope);
+        if T::INTERCEPT_NAMED_GET || T::INTERCEPT_NAMED_SET || T::INTERCEPT_NAMED_KEYS {
+            let mut config = v8::NamedPropertyHandlerConfiguration::new()
+                .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS);
+            if T::INTERCEPT_NAMED_GET {
+                config = config.getter(named_get::<T>);
+            }
+            if T::INTERCEPT_NAMED_SET {
+                config = config.setter(named_set::<T>);
+            }
+            if T::INTERCEPT_NAMED_KEYS {
+                config = config.enumerator(named_keys::<T>);
+            }
+            instance.set_named_property_handler(config);
+        }
+        if T::INTERCEPT_INDEXED_GET || T::INTERCEPT_INDEXED_SET || T::INTERCEPT_INDEXED_KEYS {
+            let mut config = v8::IndexedPropertyHandlerConfiguration::new();
+            if T::INTERCEPT_INDEXED_GET {
+                config = config.getter(indexed_get::<T>);
+            }
+            if T::INTERCEPT_INDEXED_SET {
+                config = config.setter(indexed_set::<T>);
+            }
+            if T::INTERCEPT_INDEXED_KEYS {
+                config = config.enumerator(indexed_keys::<T>);
+            }
+            instance.set_indexed_property_handler(config);
+        }
+        Class {
+            template: v8::Global::new(scope, class),
+            type_id: TypeId::of::<T>(),
+        }
     }
 
     /// A class named `name` of host objects whose Rust values are `T`s, with
@@ -799,27 +986,23 @@ impl<'s> Scope<'s, '_> {
     ) -> Class {
         let mut members = Members::new();
         declare(&mut members);
-        self.class_inner(name, TypeId::of::<T>(), None, members.list)
+        let class = self.template(name, members.list);
+        Class {
+            template: v8::Global::new(&self.0, class),
+            type_id: TypeId::of::<T>(),
+        }
     }
 
-    /// A class named `name` of host objects whose Rust values are of the type
-    /// `type_id`, with `members`, and `ty`'s interceptors, if any;
-    /// type-erased, as `class` and `class_with_interceptors` are generic and
-    /// this calls V8.
-    fn class_inner(
-        &mut self,
-        name: &str,
-        type_id: TypeId,
-        ty: Option<&HostType>,
-        members: MemberList,
-    ) -> Class {
+    /// A class's template, named `name`, with `members`: its accessors, with
+    /// one function each for getting and setting, and its methods, on its
+    /// prototype template.
+    fn template(&mut self, name: &str, members: MemberList) -> v8::Local<'s, v8::FunctionTemplate> {
         let scope = &mut self.0;
         let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
         class.set_class_name(v8::String::new(scope, name).unwrap());
         // Has V8 check, for each call to a member, that the receiver is an object
         // of the class, which the callbacks rely on.
         let signature = v8::Signature::new(scope, class);
-        let instance = class.instance_template(scope);
         let prototype = class.prototype_template(scope);
         let mut accessors: Vec<(String, [Option<v8::Local<v8::FunctionTemplate>>; 2])> = Vec::new();
         for member in members.members {
@@ -866,39 +1049,7 @@ impl<'s> Scope<'s, '_> {
                 v8::PropertyAttribute::NONE,
             );
         }
-        if let Some(ty) = ty {
-            if ty.named_get.is_some() || ty.named_set.is_some() || ty.named_keys.is_some() {
-                let mut config = v8::NamedPropertyHandlerConfiguration::new();
-                if let Some(get) = ty.named_get {
-                    config = config.getter_raw(get);
-                }
-                if let Some(set) = ty.named_set {
-                    config = config.setter_raw(set);
-                }
-                if let Some(keys) = ty.named_keys {
-                    config = config.enumerator_raw(keys);
-                }
-                config = config.flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS);
-                instance.set_named_property_handler(config);
-            }
-            if ty.indexed_get.is_some() || ty.indexed_set.is_some() || ty.indexed_keys.is_some() {
-                let mut config = v8::IndexedPropertyHandlerConfiguration::new();
-                if let Some(get) = ty.indexed_get {
-                    config = config.getter_raw(get);
-                }
-                if let Some(set) = ty.indexed_set {
-                    config = config.setter_raw(set);
-                }
-                if let Some(keys) = ty.indexed_keys {
-                    config = config.enumerator_raw(keys);
-                }
-                instance.set_indexed_property_handler(config);
-            }
-        }
-        Class {
-            template: ManuallyDrop::new(v8::Global::new(&self.0, class)),
-            type_id,
-        }
+        class
     }
 
     /// A host object of the class `class`, whose Rust value is `object`.
@@ -911,25 +1062,15 @@ impl<'s> Scope<'s, '_> {
             "`class` was made for a type other than {}",
             std::any::type_name::<T>(),
         );
-        // SAFETY: the wrappable holds a `T`, the type of the class's members,
-        // as checked above.
-        unsafe { self.instantiate(class, JSWrappedObject::new(object)) }
-    }
-
-    /// An object of `class`, which wraps `wrappable`.
-    ///
-    /// # Safety
-    ///
-    /// `wrappable` must hold a value of the type `class`'s members take.
-    unsafe fn instantiate(&mut self, class: &Class, wrappable: JSWrappedObject) -> Value<'s> {
-        let class = v8::Local::new(&self.0, &*class.template);
         let scope = &mut self.0;
-        let template = class.instance_template(scope);
+        let template = v8::Local::new(scope, &class.template).instance_template(scope);
         // A class's objects have only accessors, so making one only
         // allocates, as making its constructor does, which doesn't fail: V8
         // aborts when it runs out of memory.
         let wrapper = template.new_instance(scope).unwrap();
-        wrappable.place_inside(scope, wrapper);
+        // The wrappable holds a `T`, the type of the class's members, as
+        // checked above.
+        JSWrappedObject::new(object).place_inside(scope, wrapper);
         Value(wrapper.into())
     }
 
@@ -943,238 +1084,40 @@ impl<'s> Scope<'s, '_> {
     /// state that changes lives in a `Cell` or `RefCell`.
     pub fn function<F>(&mut self, f: F) -> Value<'s>
     where
-        F: for<'a> Fn(&mut Scope<'a, '_>, &[Value<'a>]) -> Result<Value<'a>, Exception<'a>>
+        F: for<'a> Fn(&mut Scope<'a, '_>, Arguments<'a>) -> Result<Value<'a>, Exception<'a>>
             + 'static,
     {
-        /// The function's callback. V8 calls it with its arguments, which it
-        /// reads, and its return value, which it sets, through a
-        /// [`CallbackScope`] and [`Scope`].
-        ///
-        /// # Safety
-        ///
-        /// V8 calls it only for a function made by `function_erased`, whose
-        /// data, unless `F` needs no storage, wraps a wrappable of an `F`.
-        unsafe extern "C" fn call<F>(info: *const v8::FunctionCallbackInfo)
-        where
-            F: for<'a> Fn(&mut Scope<'a, '_>, &[Value<'a>]) -> Result<Value<'a>, Exception<'a>>
+        fn call<'s, F>(
+            scope: &mut v8::PinScope<'s, '_>,
+            args: v8::FunctionCallbackArguments<'s>,
+            mut rv: v8::ReturnValue<'s, v8::Value>,
+        ) where
+            F: for<'a> Fn(&mut Scope<'a, '_>, Arguments<'a>) -> Result<Value<'a>, Exception<'a>>
                 + 'static,
         {
-            let data = !JSWrappedObject::needs_no_storage::<F>();
-            // SAFETY: the caller's.
-            unsafe {
-                slow_function(info, data, &mut |cx, data, args| {
-                    // SAFETY: the function's data wraps an `F`, if it needs
-                    // storage, which it keeps alive while it runs.
-                    let f = JSWrappedObject::closure::<F>(|| data);
-                    f(cx, args).into()
-                })
-            }
+            let cx = Scope::wrap(scope);
+            // SAFETY: V8 calls it only for a function made below, whose data
+            // wraps an `F`, if it needs storage, which it keeps alive while
+            // it runs.
+            let f = unsafe { JSWrappedObject::closure::<F>(&mut cx.0, args.data()) };
+            cx.callback(|cx| {
+                rv.set(f(cx, Arguments::new(args))?.0);
+                Ok(())
+            });
         }
 
-        /// A function's call, as `slow_function` makes it: given the Rust
-        /// value of the data, and the arguments.
-        type FunctionCall<'a> =
-            dyn for<'s> FnMut(&mut Scope<'s, '_>, NonNull<()>, &[Value<'s>]) -> Returned<'s> + 'a;
-
-        /// Runs a call V8 made to a function's callback: opens its scope, and
-        /// returns, as [`finish`] does, what `f` returns, given the Rust value
-        /// of the function's data if `data`, else a dangling pointer, and the
-        /// arguments. As [`slow_member`] is for members, it's the one call
-        /// into this crate of a function's callback.
-        ///
-        /// # Safety
-        ///
-        /// `info` must be what V8 passed the call that's running, of a
-        /// function whose data, if `data`, wraps a wrappable.
-        unsafe fn slow_function(
-            info: *const v8::FunctionCallbackInfo,
-            data: bool,
-            f: &mut FunctionCall<'_>,
-        ) {
-            let mut callback = pin!(unsafe { CallbackScope::function(info) });
-            let cx = callback.as_mut().scope();
-            // SAFETY: the caller's.
-            let args =
-                v8::FunctionCallbackArguments::from_function_callback_info(unsafe { &*info });
-            // SAFETY: the caller's.
-            let data = unsafe { data_of(cx, &args, data) };
-            let values = values_of(&args);
-            unsafe { finish(cx, info, |cx| f(cx, data, &values)) }
-        }
-
-        // SAFETY: the wrappable, if any, holds an `F`, which `call::<F>`
-        // reads it as.
-        unsafe { self.function_erased(call::<F>, JSWrappedObject::store(f)) }
-    }
-
-    /// A JavaScript function whose callback is `call`, and whose closure is
-    /// in `wrappable`, if it needs storage, which an object made to be its
-    /// data wraps: V8 wraps only objects of templates, not functions, but a
-    /// function keeps its data alive.
-    ///
-    /// # Safety
-    ///
-    /// `wrappable` must hold what `call` reads it as.
-    unsafe fn function_erased(
-        &mut self,
-        call: v8::FunctionCallback,
-        wrappable: Option<JSWrappedObject>,
-    ) -> Value<'s> {
         let scope = &mut self.0;
         let mut builder =
-            v8::Function::builder_raw(call).constructor_behavior(v8::ConstructorBehavior::Throw);
-        if let Some(wrappable) = wrappable {
+            v8::Function::builder(call::<F>).constructor_behavior(v8::ConstructorBehavior::Throw);
+        // V8 wraps only objects of templates, not functions, so an object
+        // made to be the function's data wraps its closure, if it needs
+        // storage: a function keeps its data alive.
+        if let Some(wrappable) = JSWrappedObject::store(f) {
             builder = builder.data(wrappable.into_data(scope).into());
         }
         // Making a function without a prototype or properties only
         // allocates, which doesn't fail: V8 aborts when it runs out of memory.
-        let function = builder.build(scope).unwrap();
-        Value(function.into())
-    }
-}
-
-/// A JavaScript member's call, as [`slow_member`] makes it: given the Rust
-/// values of the receiver and of the data, and the arguments.
-type MemberCall<'a> = dyn for<'s> FnMut(&mut Scope<'s, '_>, NonNull<()>, NonNull<()>, &[Value<'s>]) -> Returned<'s>
-    + 'a;
-
-/// A typed member's call, as [`slow_typed`] makes it: given the Rust values
-/// of the receiver and of the data, and the arguments, converted.
-type TypedCall<'a> = dyn FnMut(NonNull<()>, NonNull<()>, &[Converted]) -> Returned<'static> + 'a;
-
-/// Runs a call V8 made to a JavaScript member's slow callback: opens its
-/// scope, and returns, as [`finish`] does, what `f` returns, given the Rust
-/// values of the receiver and, if `data`, of the data, else a dangling
-/// pointer, and the arguments.
-///
-/// Each kind of slow callback has a function like this, which reads what its
-/// callbacks need from the call, and calls back into them once: being
-/// generic, they're compiled in the crates that use this one, and each of
-/// their calls into this one goes through a stub and can't be inlined.
-///
-/// # Safety
-///
-/// `info` must be what V8 passed the call that's running, of a member, whose
-/// signature had V8 check that the receiver is an object of its class, and
-/// whose data, if `data`, wraps a wrappable.
-unsafe fn slow_member(info: *const v8::FunctionCallbackInfo, data: bool, f: &mut MemberCall<'_>) {
-    let mut callback = pin!(unsafe { CallbackScope::function(info) });
-    let cx = callback.as_mut().scope();
-    // SAFETY: the caller's.
-    let args = v8::FunctionCallbackArguments::from_function_callback_info(unsafe { &*info });
-    // SAFETY: the caller's.
-    let (this, data) = unsafe { (wrapped(cx, args.this()), data_of(cx, &args, data)) };
-    let values = values_of(&args);
-    unsafe { finish(cx, info, |cx| f(cx, this, data, &values)) }
-}
-
-/// Runs a call V8 made to a typed member's slow callback, as [`slow_member`]
-/// does, but with the arguments converted to the primitives `kinds` lists.
-///
-/// # Safety
-///
-/// As for [`slow_member`].
-unsafe fn slow_typed(
-    info: *const v8::FunctionCallbackInfo,
-    data: bool,
-    kinds: &[Kind],
-    f: &mut TypedCall<'_>,
-) {
-    let mut callback = pin!(unsafe { CallbackScope::function(info) });
-    let cx = callback.as_mut().scope();
-    // SAFETY: the caller's.
-    let args = v8::FunctionCallbackArguments::from_function_callback_info(unsafe { &*info });
-    // SAFETY: the caller's.
-    let (this, data) = unsafe { (wrapped(cx, args.this()), data_of(cx, &args, data)) };
-    let mut converted = [Converted::Bool(false); 6];
-    for (index, kind) in kinds.iter().enumerate() {
-        // V8 has thrown if converting the argument threw.
-        let Some(argument) = kind.convert(cx, Value(args.get(index as i32))) else {
-            return;
-        };
-        converted[index] = argument;
-    }
-    unsafe { finish(cx, info, |_| f(this, data, &converted[..kinds.len()])) }
-}
-
-/// A member's receiver, a `T`, and closure, an `F`, from their Rust values.
-///
-/// # Safety
-///
-/// `this` must be a `T` and `data` an `F`, if `F` needs storage, which stay
-/// alive for `'a`.
-#[inline]
-unsafe fn member<'a, T, F>(this: NonNull<()>, data: NonNull<()>) -> (&'a T, &'a F) {
-    // SAFETY: the caller's.
-    unsafe {
-        (
-            this.cast::<T>().as_ref(),
-            JSWrappedObject::closure::<F>(|| data),
-        )
-    }
-}
-
-/// The Rust value in the wrappable `object` wraps.
-///
-/// # Safety
-///
-/// `object` must be an API wrapper of a wrappable, which stays alive while
-/// the call `cx` is for runs.
-unsafe fn wrapped(cx: &mut Scope, object: v8::Local<v8::Object>) -> NonNull<()> {
-    // SAFETY: the caller's.
-    let wrappable = unsafe { JSWrappedObject::unwrapping(&mut cx.0, object) };
-    wrappable
-        .expect("a receiver or data wraps a wrappable")
-        .value
-}
-
-/// The Rust value of a function's or a member's data if `data`, else a
-/// dangling pointer, which a closure that needs no storage gets.
-///
-/// # Safety
-///
-/// As for [`wrapped`], for the data, if `data`.
-unsafe fn data_of(cx: &mut Scope, args: &v8::FunctionCallbackArguments, data: bool) -> NonNull<()> {
-    if !data {
-        return NonNull::dangling();
-    }
-    let object = v8::Local::<v8::Object>::try_from(args.data()).unwrap();
-    // SAFETY: the caller's.
-    unsafe { wrapped(cx, object) }
-}
-
-/// A call's arguments, the first few inline, so that most calls don't
-/// allocate.
-fn values_of<'s>(args: &v8::FunctionCallbackArguments<'s>) -> SmallVec<[Value<'s>; 8]> {
-    (0..args.length()).map(|i| Value(args.get(i))).collect()
-}
-
-/// Sets the return value of the call V8 made with `info` to what `call`
-/// returns, or throws it, or a JavaScript `Error` if `call` panics.
-///
-/// # Safety
-///
-/// `info` must be what V8 passed the call `cx` is for.
-unsafe fn finish<'s>(
-    cx: &mut Scope<'s, '_>,
-    info: *const v8::FunctionCallbackInfo,
-    call: impl FnOnce(&mut Scope<'s, '_>) -> Returned<'s>,
-) {
-    let returned = panic::catch_unwind(AssertUnwindSafe(|| call(&mut *cx)))
-        .unwrap_or_else(|panic| Returned::Error(Error::from_panic(panic)));
-    // SAFETY: the caller's.
-    let mut return_value = v8::ReturnValue::from_function_callback_info(unsafe { &*info });
-    match returned {
-        Returned::Value(value) => return_value.set(value.0),
-        Returned::Bool(value) => return_value.set_bool(value),
-        Returned::Int32(value) => return_value.set_int32(value),
-        Returned::Uint32(value) => return_value.set_uint32(value),
-        Returned::Number(value) => return_value.set_double(value),
-        Returned::Nothing => {}
-        Returned::Exception(exception) => {
-            cx.0.throw_exception(exception.0);
-        }
-        Returned::Error(error) => error.throw(cx),
+        Value(builder.build(scope).unwrap().into())
     }
 }
 
@@ -1182,27 +1125,17 @@ impl<'s> Value<'s> {
     /// The value if it's a host object of the type `T`, which stays alive
     /// for as long as the scope.
     pub fn as_host<T: 'static>(self, cx: &mut Scope<'s, '_>) -> Option<&'s T> {
-        /// The Rust value in `value`'s wrappable, if it's a host object of the
-        /// type `type_id`, which its wrappable records.
-        fn host_value(
-            cx: &mut Scope,
-            value: v8::Local<v8::Value>,
-            type_id: TypeId,
-        ) -> Option<NonNull<()>> {
-            let object = v8::Local::<v8::Object>::try_from(value).ok()?;
-            if !object.is_api_wrapper() {
-                return None;
-            }
-            // SAFETY: `object` is an API wrapper, and the wrappable is only read
-            // here, while `object` is in the scope.
-            let wrappable = unsafe { JSWrappedObject::unwrapping(&mut cx.0, object) }?;
-            (wrappable.type_id == type_id).then_some(wrappable.value)
+        let object = v8::Local::<v8::Object>::try_from(self.0).ok()?;
+        if !object.is_api_wrapper() {
+            return None;
         }
-
-        let value = host_value(cx, self.0, TypeId::of::<T>())?;
-        // SAFETY: `value` is a `T`, in the wrappable of the object `self` is,
-        // which the scope keeps alive.
-        Some(unsafe { value.cast::<T>().as_ref() })
+        // SAFETY: `object` is an API wrapper, and the wrappable is only read
+        // here, while `object` is in the scope.
+        let wrappable = unsafe { JSWrappedObject::unwrapping(&mut cx.0, object) }?;
+        // SAFETY: the wrappable records the type of its value, which `object`,
+        // in the scope, keeps alive.
+        (wrappable.type_id == TypeId::of::<T>())
+            .then(|| unsafe { wrappable.value.cast::<T>().as_ref() })
     }
 }
 
@@ -1266,21 +1199,26 @@ impl JSWrappedObject {
         mem::size_of::<F>() == 0 && !mem::needs_drop::<F>()
     }
 
-    /// A function's or a member's closure: made from a dangling pointer if it
-    /// needs no storage ([`needs_no_storage`](Self::needs_no_storage)), or
-    /// else read from the wrappable `data` gives.
+    /// A function's or a member's closure, from its data: made from a
+    /// dangling pointer if it needs no storage
+    /// ([`needs_no_storage`](Self::needs_no_storage)), or else read from the
+    /// wrappable the data wraps.
     ///
     /// # Safety
     ///
-    /// `data` must give the value of a wrappable of an `F`, if it's called, which
-    /// lives for `'a`.
-    unsafe fn closure<'a, F>(data: impl FnOnce() -> NonNull<()>) -> &'a F {
+    /// Unless `F` needs no storage, `data` must wrap a wrappable of an `F`,
+    /// which lives for `'a`.
+    unsafe fn closure<'a, F>(isolate: &mut v8::Isolate, data: v8::Local<v8::Value>) -> &'a F {
         if Self::needs_no_storage::<F>() {
             // SAFETY: an `F` takes no memory, and there are no others.
-            unsafe { NonNull::<F>::dangling().as_ref() }
-        } else {
-            // SAFETY: the caller's.
-            unsafe { data().cast::<F>().as_ref() }
+            return unsafe { NonNull::<F>::dangling().as_ref() };
+        }
+        let data = v8::Local::<v8::Object>::try_from(data).expect("the data is an object");
+        // SAFETY: the caller's.
+        unsafe {
+            let wrappable = Self::unwrapping(isolate, data);
+            let wrappable = wrappable.expect("a function's or a member's data wraps a wrappable");
+            wrappable.value.cast::<F>().as_ref()
         }
     }
 
@@ -1365,70 +1303,6 @@ unsafe impl v8::cppgc::GarbageCollected for JSWrappedObject {
     }
 }
 
-/// rusty_v8's `v8::CallbackScope` for a call V8 makes to an interceptor or a
-/// function, which a generic callback opens and closes through this, as it
-/// can't call V8 itself.
-struct CallbackScope {
-    // Dropped in `Drop`.
-    storage: ManuallyDrop<v8::ScopeStorage<v8::CallbackScope<'static>>>,
-    /// The scope, once open: a pointer into `storage`, which is pinned.
-    scope: Option<v8::PinnedRef<'static, v8::CallbackScope<'static>>>,
-}
-
-impl CallbackScope {
-    /// # Safety
-    ///
-    /// `info` must be what V8 passed the interceptor that's running,
-    /// and the scope must be dropped before it returns.
-    unsafe fn interceptor(info: *const v8::PropertyCallbackInfo<()>) -> CallbackScope {
-        // SAFETY: the caller's. The `'static` the scope takes from
-        // `info` is the lifetime of its handles, which `scope` shortens
-        // to the borrow of `self`.
-        let storage = unsafe { v8::CallbackScope::new(&*info) };
-        CallbackScope {
-            storage: ManuallyDrop::new(storage),
-            scope: None,
-        }
-    }
-
-    /// # Safety
-    ///
-    /// As for [`CallbackScope::interceptor`], for the function that's running.
-    unsafe fn function(info: *const v8::FunctionCallbackInfo) -> CallbackScope {
-        // SAFETY: as in `CallbackScope::interceptor`.
-        let storage = unsafe { v8::CallbackScope::new(&*info) };
-        CallbackScope {
-            storage: ManuallyDrop::new(storage),
-            scope: None,
-        }
-    }
-
-    /// The callback's scope, opened the first time.
-    fn scope<'a>(self: Pin<&'a mut CallbackScope>) -> &'a mut Scope<'a, 'a> {
-        // SAFETY: neither field is moved out of the pinned scope.
-        let this = unsafe { self.get_unchecked_mut() };
-        let scope = this.scope.get_or_insert_with(|| {
-            // SAFETY: `storage` is pinned with `self`.
-            let storage = unsafe { Pin::new_unchecked(&mut *this.storage) };
-            // SAFETY: the scope points into the pinned `self`, and the
-            // references to it this returns live no longer than it.
-            unsafe { mem::transmute(storage.init()) }
-        });
-        let scope = Scope::wrap(scope);
-        // SAFETY: shortens the lifetimes of the scope and its handles
-        // to the borrow of `self`.
-        unsafe { mem::transmute::<&mut Scope<'static, 'static>, &'a mut Scope<'a, 'a>>(scope) }
-    }
-}
-
-impl Drop for CallbackScope {
-    fn drop(&mut self) {
-        self.scope = None;
-        // SAFETY: it's not used again.
-        unsafe { ManuallyDrop::drop(&mut self.storage) };
-    }
-}
-
 impl<'s> Scope<'s, '_> {
     /// Runs `f`, a call to a host object or a function, and returns what it
     /// returns, or an `Error` if it panics.
@@ -1439,6 +1313,14 @@ impl<'s> Scope<'s, '_> {
         match panic::catch_unwind(AssertUnwindSafe(|| f(&mut *self))) {
             Ok(result) => result,
             Err(panic) => Err(Error::from_panic(panic).to_exception(self)),
+        }
+    }
+
+    /// Runs `f`, a callback's call to Rust code, and throws what it returns as
+    /// an error, or an `Error` if it panics.
+    fn callback(&mut self, f: impl FnOnce(&mut Self) -> Result<(), Exception<'s>>) {
+        if let Err(exception) = self.catch(f) {
+            self.0.throw_exception(exception.0);
         }
     }
 }
@@ -1466,350 +1348,4 @@ fn illegal_constructor<'s>(
 ) {
     let error = Scope::wrap(scope).type_error("Illegal constructor");
     scope.throw_exception(error.0);
-}
-
-/// The interceptors a [`HostInterceptor`] type asks for, which its classes
-/// have.
-struct HostType {
-    named_get: Option<v8::NamedPropertyGetterCallback>,
-    named_set: Option<v8::NamedPropertySetterCallback>,
-    named_keys: Option<v8::NamedPropertyEnumeratorCallback>,
-    indexed_get: Option<v8::IndexedPropertyGetterCallback>,
-    indexed_set: Option<v8::IndexedPropertySetterCallback>,
-    indexed_keys: Option<v8::IndexedPropertyEnumeratorCallback>,
-}
-
-impl HostType {
-    const fn of<T: HostInterceptor>() -> &'static HostType {
-        /// A generic interceptor's call of its type's [`HostInterceptor::get`], given its
-        /// holder's Rust value, as [`intercept_get`] makes it.
-        type Get<'a> = dyn for<'s> FnMut(
-                &mut Scope<'s, '_>,
-                NonNull<()>,
-                Key<'_>,
-            ) -> Result<Option<Value<'s>>, Exception<'s>>
-            + 'a;
-
-        /// A generic interceptor's call of its type's [`HostInterceptor::set`], as
-        /// [`intercept_set`] makes it.
-        type Set<'a> = dyn for<'s> FnMut(
-                &mut Scope<'s, '_>,
-                NonNull<()>,
-                Key<'_>,
-                Value<'s>,
-            ) -> Result<bool, Exception<'s>>
-            + 'a;
-
-        /// A generic interceptor's call of its type's [`HostInterceptor::keys`], as
-        /// [`intercept_keys`] makes it.
-        type Keys<'a> = dyn for<'s> FnMut(&mut Scope<'s, '_>, NonNull<()>) -> Result<Vec<String>, Exception<'s>>
-            + 'a;
-
-        /// The key of the property V8 called an interceptor for, as V8 passed it.
-        enum InterceptedKey {
-            Name(v8::SealedLocal<v8::Name>),
-            Index(u32),
-        }
-
-        /// Runs a call V8 made to a getter interceptor: opens its scope, reads the
-        /// key and the holder's Rust value, passes them to `get`, and sets the
-        /// call's return value to what it gets, or throws what it throws, or an
-        /// `Error` if it panics. As [`slow_member`] is for a member's slow
-        /// callback, it's the one call into this crate of a getter
-        /// interceptor.
-        ///
-        /// # Safety
-        ///
-        /// `info` must be what V8 passed the getter interceptor that's running, of a
-        /// host object template, for `key`.
-        unsafe fn intercept_get(
-            info: *const v8::PropertyCallbackInfo<v8::Value>,
-            key: InterceptedKey,
-            get: &mut Get<'_>,
-        ) -> v8::Intercepted {
-            let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
-            let cx = callback.as_mut().scope();
-            let mut buffer = [MaybeUninit::uninit(); NAME_BUFFER];
-            let name;
-            let key = match key {
-                InterceptedKey::Index(index) => Key::Index(index),
-                InterceptedKey::Name(key) => {
-                    // SAFETY: the caller's.
-                    let Some(key) = (unsafe { property_name(cx, key, &mut buffer) }) else {
-                        return v8::Intercepted::kNo;
-                    };
-                    name = key;
-                    Key::Name(&name)
-                }
-            };
-            // SAFETY: the caller's.
-            let holder = unsafe { holder(cx, info.cast()) };
-            match cx.catch(|cx| get(cx, holder, key)) {
-                Ok(Some(value)) => {
-                    // SAFETY: the caller's.
-                    v8::ReturnValue::from_property_callback_info(unsafe { &*info }).set(value.0);
-                    v8::Intercepted::kYes
-                }
-                Ok(None) => v8::Intercepted::kNo,
-                Err(exception) => {
-                    cx.0.throw_exception(exception.0);
-                    v8::Intercepted::kYes
-                }
-            }
-        }
-
-        /// Runs a call V8 made to a setter interceptor, as [`intercept_get`] does to
-        /// a getter interceptor, and tells V8 whether `set` set the property.
-        ///
-        /// # Safety
-        ///
-        /// `info` must be what V8 passed the setter interceptor that's running, of a
-        /// host object template, for `key` and `value`.
-        unsafe fn intercept_set(
-            info: *const v8::PropertyCallbackInfo<v8::Boolean>,
-            key: InterceptedKey,
-            value: v8::SealedLocal<v8::Value>,
-            set: &mut Set<'_>,
-        ) -> v8::Intercepted {
-            let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
-            let cx = callback.as_mut().scope();
-            let mut buffer = [MaybeUninit::uninit(); NAME_BUFFER];
-            let name;
-            let key = match key {
-                InterceptedKey::Index(index) => Key::Index(index),
-                InterceptedKey::Name(key) => {
-                    // SAFETY: the caller's.
-                    let Some(key) = (unsafe { property_name(cx, key, &mut buffer) }) else {
-                        return v8::Intercepted::kNo;
-                    };
-                    name = key;
-                    Key::Name(&name)
-                }
-            };
-            // SAFETY: the caller's.
-            let value = Value(unsafe { cx.0.unseal(value) });
-            // SAFETY: the caller's.
-            let holder = unsafe { holder(cx, info.cast()) };
-            match cx.catch(|cx| set(cx, holder, key, value)) {
-                Ok(true) => {
-                    // SAFETY: the caller's.
-                    v8::ReturnValue::from_property_callback_info(unsafe { &*info }).set_bool(true);
-                    v8::Intercepted::kYes
-                }
-                Ok(false) => v8::Intercepted::kNo,
-                Err(exception) => {
-                    cx.0.throw_exception(exception.0);
-                    v8::Intercepted::kYes
-                }
-            }
-        }
-
-        /// Runs a call V8 made to an enumerator interceptor, as [`intercept_get`]
-        /// does to a getter interceptor, and sets its return value to the keys
-        /// `keys` lists: those that are array indices if `indices`, else the others.
-        ///
-        /// # Safety
-        ///
-        /// `info` must be what V8 passed the enumerator interceptor that's running,
-        /// of a host object template.
-        unsafe fn intercept_keys(
-            info: *const v8::PropertyCallbackInfo<v8::Array>,
-            indices: bool,
-            keys: &mut Keys<'_>,
-        ) {
-            /// Whether `key` is an array index, which V8 passes to the indexed
-            /// interceptors, rather than the named ones.
-            fn array_index(key: &str) -> Option<u32> {
-                let index: u32 = key.parse().ok()?;
-                (index != u32::MAX && index.to_string() == key).then_some(index)
-            }
-
-            let mut callback = pin!(unsafe { CallbackScope::interceptor(info.cast()) });
-            let cx = callback.as_mut().scope();
-            // SAFETY: the caller's.
-            let holder = unsafe { holder(cx, info.cast()) };
-            let keys = match cx.catch(|cx| keys(cx, holder)) {
-                Ok(keys) => keys,
-                Err(exception) => {
-                    cx.0.throw_exception(exception.0);
-                    return;
-                }
-            };
-            let scope = &cx.0;
-            let keys: Vec<v8::Local<v8::Value>> = keys
-                .iter()
-                .filter_map(|key| match (indices, array_index(key)) {
-                    (true, Some(index)) => {
-                        Some(v8::Integer::new_from_unsigned(scope, index).into())
-                    }
-                    (false, None) => v8::String::new(scope, key).map(Into::into),
-                    _ => None,
-                })
-                .collect();
-            // SAFETY: the caller's.
-            v8::ReturnValue::from_property_callback_info(unsafe { &*info })
-                .set(v8::Array::new_with_elements(scope, &keys));
-        }
-
-        /// The name of the property an interceptor was called for, if it's a
-        /// string: in `buffer` if it fits, as most do, or else allocated. Symbols
-        /// aren't intercepted (`ONLY_INTERCEPT_STRINGS`).
-        ///
-        /// # Safety
-        ///
-        /// `key` must be the key V8 passed the interceptor `cx` is for.
-        unsafe fn property_name<'a>(
-            cx: &mut Scope,
-            key: v8::SealedLocal<v8::Name>,
-            buffer: &'a mut [MaybeUninit<u8>; NAME_BUFFER],
-        ) -> Option<Cow<'a, str>> {
-            // SAFETY: the caller's.
-            let key = unsafe { cx.0.unseal(key) };
-            let key = v8::Local::<v8::String>::try_from(key).ok()?;
-            Some(key.to_rust_cow_lossy(&mut cx.0, buffer))
-        }
-
-        /// The Rust value in the wrappable of the holder an interceptor was called
-        /// for.
-        ///
-        /// # Safety
-        ///
-        /// `info` must be what V8 passed an interceptor of a host object template
-        /// that's running, for `cx`.
-        unsafe fn holder(cx: &mut Scope, info: *const v8::PropertyCallbackInfo<()>) -> NonNull<()> {
-            unsafe extern "C" {
-                /// rusty_v8's binding of V8's `PropertyCallbackInfo::Holder`, in the
-                /// V8 library this crate links. rusty_v8 offers it only through
-                /// `PropertyCallbackArguments`, which only its own wrappers of Rust
-                /// callbacks can make.
-                fn v8__PropertyCallbackInfo__Holder(
-                    info: *const v8::PropertyCallbackInfo<()>,
-                ) -> v8::Local<'static, v8::Object>;
-            }
-
-            // SAFETY: the caller's. A `Local` is the pointer to its handle that the
-            // binding returns (`#[repr(C)]`), here for as long as the interceptor
-            // runs.
-            let holder = unsafe { v8__PropertyCallbackInfo__Holder(info) };
-            // SAFETY: the holder, an API wrapper of a host object template, stays
-            // alive while the interceptor runs, which `holder` is called from.
-            let wrappable = unsafe { JSWrappedObject::unwrapping(&mut cx.0, holder) };
-            wrappable.expect("a host object wraps a wrappable").value
-        }
-
-        // The interceptors of `T`'s classes, each of which calls one of
-        // `intercept_get`, `intercept_set` and `intercept_keys`, which calls
-        // back into it once, to call `T`'s method.
-        //
-        // SAFETY: V8 calls them only as the interceptors of `T`'s classes,
-        // which `class_inner` registers them as, whose holders wrap `T`s.
-        unsafe extern "C" fn named_get<T: HostInterceptor>(
-            key: v8::SealedLocal<v8::Name>,
-            info: *const v8::PropertyCallbackInfo<v8::Value>,
-        ) -> v8::Intercepted {
-            unsafe {
-                intercept_get(info, InterceptedKey::Name(key), &mut |cx, holder, key| {
-                    holder.cast::<T>().as_ref().get(cx, key)
-                })
-            }
-        }
-
-        unsafe extern "C" fn indexed_get<T: HostInterceptor>(
-            index: u32,
-            info: *const v8::PropertyCallbackInfo<v8::Value>,
-        ) -> v8::Intercepted {
-            unsafe {
-                intercept_get(
-                    info,
-                    InterceptedKey::Index(index),
-                    &mut |cx, holder, key| holder.cast::<T>().as_ref().get(cx, key),
-                )
-            }
-        }
-
-        unsafe extern "C" fn named_set<T: HostInterceptor>(
-            key: v8::SealedLocal<v8::Name>,
-            value: v8::SealedLocal<v8::Value>,
-            info: *const v8::PropertyCallbackInfo<v8::Boolean>,
-        ) -> v8::Intercepted {
-            unsafe {
-                intercept_set(
-                    info,
-                    InterceptedKey::Name(key),
-                    value,
-                    &mut |cx, holder, key, value| holder.cast::<T>().as_ref().set(cx, key, value),
-                )
-            }
-        }
-
-        unsafe extern "C" fn indexed_set<T: HostInterceptor>(
-            index: u32,
-            value: v8::SealedLocal<v8::Value>,
-            info: *const v8::PropertyCallbackInfo<v8::Boolean>,
-        ) -> v8::Intercepted {
-            unsafe {
-                intercept_set(
-                    info,
-                    InterceptedKey::Index(index),
-                    value,
-                    &mut |cx, holder, key, value| holder.cast::<T>().as_ref().set(cx, key, value),
-                )
-            }
-        }
-
-        unsafe extern "C" fn named_keys<T: HostInterceptor>(
-            info: *const v8::PropertyCallbackInfo<v8::Array>,
-        ) {
-            unsafe {
-                intercept_keys(info, false, &mut |cx, holder| {
-                    holder.cast::<T>().as_ref().keys(cx)
-                })
-            }
-        }
-
-        unsafe extern "C" fn indexed_keys<T: HostInterceptor>(
-            info: *const v8::PropertyCallbackInfo<v8::Array>,
-        ) {
-            unsafe {
-                intercept_keys(info, true, &mut |cx, holder| {
-                    holder.cast::<T>().as_ref().keys(cx)
-                })
-            }
-        }
-
-        const {
-            &HostType {
-                named_get: if T::INTERCEPT_NAMED_GET {
-                    Some(named_get::<T>)
-                } else {
-                    None
-                },
-                named_set: if T::INTERCEPT_NAMED_SET {
-                    Some(named_set::<T>)
-                } else {
-                    None
-                },
-                indexed_get: if T::INTERCEPT_INDEXED_GET {
-                    Some(indexed_get::<T>)
-                } else {
-                    None
-                },
-                indexed_set: if T::INTERCEPT_INDEXED_SET {
-                    Some(indexed_set::<T>)
-                } else {
-                    None
-                },
-                named_keys: if T::INTERCEPT_NAMED_KEYS {
-                    Some(named_keys::<T>)
-                } else {
-                    None
-                },
-                indexed_keys: if T::INTERCEPT_INDEXED_KEYS {
-                    Some(indexed_keys::<T>)
-                } else {
-                    None
-                },
-            }
-        }
-    }
 }

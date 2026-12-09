@@ -32,17 +32,15 @@ impl HostInterceptor for Functions {
         key: Key<'_>,
     ) -> Result<Option<Value<'s>>, Exception<'s>> {
         Ok(Some(match key {
-            Key::Name("double") => cx.function(|cx, args| {
+            Key::Name("double") => cx.function(|cx, mut args| {
                 let number = args
-                    .first()
+                    .next()
                     .and_then(|value| value.as_number())
                     .ok_or_else(|| cx.type_error("not a number"))?;
                 Ok(cx.number(number * 2.0))
             }),
             Key::Name("count") => cx.function(|cx, args| Ok(cx.number(args.len() as f64))),
-            Key::Name("last") => {
-                cx.function(|cx, args| Ok(args.last().copied().unwrap_or(cx.undefined())))
-            }
+            Key::Name("last") => cx.function(|cx, args| Ok(args.last().unwrap_or(cx.undefined()))),
             Key::Name("panic") => cx.function(|_, _| panic!("no function")),
             Key::Name("tick") => {
                 let ticks = self.ticks.clone();
@@ -190,12 +188,12 @@ fn sets_global_functions() {
                 Ok(cx.undefined())
             });
             cx.set_global("tick", tick)?;
-            let define = cx.function(|cx, args| {
+            let define = cx.function(|cx, mut args| {
                 let name = args
-                    .first()
+                    .next()
                     .and_then(|name| name.as_string(cx))
                     .ok_or_else(|| cx.type_error("not a name"))?;
-                let value = args.get(1).copied().unwrap_or_else(|| cx.undefined());
+                let value = args.next().unwrap_or_else(|| cx.undefined());
                 cx.set_global(&name, value)
                     .map_err(|error| cx.error(&error))?;
                 Ok(cx.undefined())

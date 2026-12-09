@@ -607,8 +607,8 @@ fn recognizes_host_objects() {
             let tag = cx.class::<Tag>("Tag", |_| {});
             let tag = cx.instance(&tag, Tag(7));
             cx.set_global("tag", tag)?;
-            let which = cx.function(|cx, args| {
-                let value = args.first().copied().unwrap_or_else(|| cx.undefined());
+            let which = cx.function(|cx, mut args| {
+                let value = args.next().unwrap_or_else(|| cx.undefined());
                 let kind = if value.as_host::<Answers>(cx).is_some() {
                     "answers".to_owned()
                 } else if value.as_host::<Store>(cx).is_some() {
