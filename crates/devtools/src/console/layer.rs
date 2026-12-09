@@ -18,6 +18,12 @@ use super::{ConsoleMessage, Field, MessageKind, Source, SpanContext, ValueKind};
 /// It broadcasts each message from whichever thread logged it, to the
 /// [`ConsoleLog`](super::ConsoleLog) made with it and to the connections to
 /// the console's socket.
+///
+/// Two kinds of fields an event can have are for the console, not shown:
+/// - `source.file` and `source.line`, where the code that logged the
+///   message is, in place of the event's own, as for a script's message;
+/// - `console.clear`, which has the console clear its rows before it shows
+///   the message.
 pub struct ConsoleLayer {
     pub(super) messages: async_broadcast::Sender<ConsoleMessage>,
     /// When logging started; message times count from it.
@@ -76,6 +82,18 @@ where
         if event.is_log() {
             fields.retain(|field| !field.name.starts_with("log."));
         }
+        let mut file = metadata.file().map(str::to_owned);
+        let mut line = metadata.line();
+        let mut kind = MessageKind::Log(*metadata.level());
+        fields.retain(|field| {
+            match field.name {
+                "source.file" => file = Some(field.value.clone()),
+                "source.line" => line = field.value.parse().ok(),
+                "console.clear" => kind = MessageKind::Clear,
+                _ => return true,
+            }
+            false
+        });
         let text = match fields.iter().position(|field| field.name == "message") {
             Some(index) => fields.remove(index).value,
             None => String::new(),
@@ -93,15 +111,15 @@ where
                 .collect()
         });
         let message = ConsoleMessage {
-            kind: MessageKind::Log(*metadata.level()),
+            kind,
             text,
             fields,
             spans,
             source: Some(Source {
                 target: metadata.target().to_owned(),
                 module_path: metadata.module_path().map(str::to_owned),
-                file: metadata.file().map(str::to_owned),
-                line: metadata.line(),
+                file,
+                line,
                 thread: std::thread::current().name().map(str::to_owned),
             }),
             time: self.startup.elapsed(),

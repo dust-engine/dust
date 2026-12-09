@@ -76,3 +76,10 @@ rust_test(
     edition = "2024",
     deps = [":dust_v8"],
 )
+
+rust_test(
+    name = "console_test",
+    srcs = ["tests/console.rs"],
+    edition = "2024",
+    deps = [":dust_v8"],
+)

@@ -124,6 +124,9 @@ enum MessageKind {
     Output,
     /// What a line threw, or why it couldn't run.
     CommandError,
+    /// A log message that clears the rows before it (`console.clear`
+    /// field).
+    Clear,
 }
 
 #[derive(Clone)]
@@ -256,6 +259,7 @@ impl Scope {
             MessageKind::Log(Level::INFO) => Scope::Infos,
             MessageKind::Log(Level::DEBUG) => Scope::Debugs,
             MessageKind::Log(_) => Scope::Traces,
+            MessageKind::Clear => Scope::Infos,
             MessageKind::Command | MessageKind::Output | MessageKind::CommandError => {
                 Scope::Evaluations
             }
@@ -416,6 +420,9 @@ struct Row {
 
 impl Transcript {
     fn push(&mut self, message: ConsoleMessage) {
+        if message.kind == MessageKind::Clear {
+            self.rows.clear();
+        }
         self.received[Scope::of(message.kind) as usize] = true;
         self.pushed += 1;
         if let Some(last) = self.rows.back_mut()

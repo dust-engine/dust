@@ -237,3 +237,35 @@ fn prompt_history() {
     assert_eq!(browse(false), "ec");
     assert_eq!(browse(false), "ec");
 }
+
+/// An event's `source.file` and `source.line` fields are its location, and
+/// its `console.clear` field clears the rows before it.
+#[test]
+fn console_fields() {
+    let messages = capture(|| {
+        tracing::event!(target: "js", Level::INFO, source.file = "game.js", source.line = 7u32, "hi");
+        tracing::event!(target: "js", Level::INFO, console.clear = true, "Console was cleared");
+    });
+    let [logged, cleared] = &messages[..] else {
+        panic!("expected two messages");
+    };
+    assert_eq!(logged.kind, MessageKind::Log(Level::INFO));
+    assert!(logged.fields.is_empty());
+    let source = logged.source.as_ref().unwrap();
+    assert_eq!(source.target, "js");
+    assert_eq!(source.file.as_deref(), Some("game.js"));
+    assert_eq!(source.line, Some(7));
+    assert_eq!(cleared.kind, MessageKind::Clear);
+    assert!(cleared.fields.is_empty());
+
+    let mut transcript = Transcript::default();
+    transcript.push(output("before"));
+    transcript.push(cleared.clone());
+    transcript.push(output("after"));
+    let rows: Vec<_> = transcript
+        .rows
+        .iter()
+        .map(|row| &row.message.text[..])
+        .collect();
+    assert_eq!(rows, ["Console was cleared", "after"]);
+}

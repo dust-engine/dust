@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 bevy.workspace = true
 dust_v8.workspace = true
+tracing = "0.1"

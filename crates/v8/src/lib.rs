@@ -20,11 +20,17 @@
 //!
 //! Rust reads the values scripts pass it, objects and arrays among them
 //! ([`Object`], [`Array`]), without converting them.
+//!
+//! Each context has V8's own `console`, with all a browser's methods, whose
+//! calls go to the runtime's console handler ([`Runtime::set_console_handler`]).
 
+mod console;
 mod host;
 
 use std::sync::Once;
 
+use console::Inspector;
+pub use console::{ConsoleKind, ConsoleMessage, StackFrame};
 use host::HostTemplates;
 pub use host::{
     Arguments, Class, Error, HostInterceptor, Key, Members, Method, Primitive, Returns,
@@ -34,6 +40,9 @@ pub use host::{
 /// it, on the thread that made it. Its scripts run in [`Context`]s, which it
 /// makes.
 pub struct Runtime {
+    // Dropped before the isolate it inspects.
+    inspector: Inspector,
+    console_handler: console::Handler,
     isolate: v8::OwnedIsolate,
 }
 
@@ -59,13 +68,30 @@ impl Runtime {
         let mut isolate = v8::Isolate::new(v8::CreateParams::default());
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_slot(HostTemplates::default());
-        Runtime { isolate }
+        let console_handler = console::Handler::default();
+        Runtime {
+            inspector: Inspector::new(&mut isolate, console_handler.clone()),
+            console_handler,
+            isolate,
+        }
     }
 
-    /// Makes a context, with only JavaScript's own globals.
+    /// Has `handler` receive the calls to `console`'s methods in the
+    /// runtime's contexts, from now on, while they're made. It replaces the
+    /// handler before; with none, as at first, they do nothing.
+    ///
+    /// `handler` can't use the runtime: a call that it makes to `console`
+    /// doesn't reach it.
+    pub fn set_console_handler(&mut self, handler: impl FnMut(ConsoleMessage) + 'static) {
+        *self.console_handler.borrow_mut() = Some(Box::new(handler));
+    }
+
+    /// Makes a context, with only JavaScript's own globals, `console` among
+    /// them.
     pub fn new_context(&mut self) -> Context {
         v8::scope!(let scope, &mut self.isolate);
         let context = v8::Context::new(scope, Default::default());
+        self.inspector.context_created(context);
         Context {
             context: v8::Global::new(scope, context),
         }
@@ -90,7 +116,11 @@ impl Runtime {
     /// here. Among them is garbage collection work, such as the sweeping that
     /// drops the host objects a collection has freed; V8 queues tasks
     /// whenever it runs, so call this regularly, such as once a frame.
+    ///
+    /// It also lets go of the values given to `console` since it last ran,
+    /// which V8 otherwise keeps alive, for its DevTools.
     pub fn run_tasks(&mut self) {
+        self.inspector.discard_messages();
         let platform = v8::V8::get_current_platform();
         while v8::Platform::pump_message_loop(&platform, &self.isolate, false) {}
     }
@@ -99,6 +129,7 @@ impl Runtime {
     /// short of memory. It drops the host objects it frees before this
     /// returns.
     pub fn collect_garbage(&mut self) {
+        self.inspector.discard_messages();
         self.isolate.low_memory_notification();
     }
 }

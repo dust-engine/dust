@@ -580,7 +580,7 @@ fn icon(kind: MessageKind, theme: &Theme) -> AnyElement {
             icon(IconName::CircleX, theme.danger)
         }
         MessageKind::Log(Level::WARN) => icon(IconName::TriangleAlert, theme.warning),
-        MessageKind::Log(Level::INFO) => icon(IconName::Info, theme.info),
+        MessageKind::Log(Level::INFO) | MessageKind::Clear => icon(IconName::Info, theme.info),
         MessageKind::Log(Level::DEBUG) => icon(IconName::Ellipsis, theme.foreground),
         MessageKind::Log(_) => div()
             .size(px(3.))

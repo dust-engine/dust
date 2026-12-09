@@ -2700,6 +2700,7 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "dust_v8",
+ "tracing",
 ]
 
 [[package]]
@@ -2769,6 +2770,7 @@ dependencies = [
 name = "dust_v8"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "v8",
 ]
 

@@ -10,6 +10,9 @@
 //! ([`Runtime::run_tasks`]), such as the garbage collector's, which drop the
 //! host objects it has freed.
 //!
+//! Scripts' calls to `console`, such as `console.log`, log through `tracing`,
+//! with the target `js`, as the rest of the game does (`console`).
+//!
 //! It also makes the console's context. [`eval_console_command`] runs a
 //! script there with a mutable borrow of the world, scoped to that call
 //! ([`Scoped`]), as `globalThis.world`.
@@ -23,6 +26,7 @@
 #[cfg(test)]
 extern crate test;
 
+mod console;
 mod reflect;
 mod world;
 
@@ -46,8 +50,10 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new() -> Runtime {
+        let mut runtime = dust_v8::Runtime::new();
+        runtime.set_console_handler(console::Logger::default().into_handler());
         Runtime {
-            runtime: dust_v8::Runtime::new(),
+            runtime,
             classes: Rc::default(),
         }
     }
