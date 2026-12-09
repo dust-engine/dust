@@ -349,7 +349,7 @@ impl Error {
     }
 
     /// The JavaScript error object to throw.
-    fn to_exception<'s>(&self, cx: &mut Scope<'s, '_>) -> Exception<'s> {
+    pub fn to_exception<'s>(&self, cx: &mut Scope<'s, '_>) -> Exception<'s> {
         match self {
             Error::Error(message) => cx.error(message),
             Error::TypeError(message) => cx.type_error(message),

@@ -10,7 +10,11 @@
 //! Any other value becomes a [`Reflected`], a host object that holds a copy of
 //! it, of a class of its type, named for it (`Entity`), and made at runtime
 //! from its [`TypeInfo`] the first time a value of the type is made
-//! ([`Classes`]). The class has:
+//! ([`Classes`]). A resource's handle ([`resource`]), a [`ResourceRef`], holds
+//! no copy, but reads the resource from the world each time a script reads
+//! it, and throws a `TypeError` while the world isn't available or doesn't
+//! have the resource; it has a class of its type too, with the same members,
+//! distinct from the copies'. The class has:
 //!
 //! - an accessor for each of a struct's fields, which reads it as [`to_js`]
 //!   converts it; one of a field of a boolean or a number reads it as a
@@ -20,9 +24,9 @@
 //! - `equals(other)`, whether `other`, a reflected value, is equal to it
 //!   ([`PartialReflect::reflect_partial_eq`]), which throws a `TypeError` for
 //!   any other value: each conversion makes a new object, so two objects of
-//!   one value aren't `===`.
+//!   one value aren't `===`. A copy's takes only copies, and a handle's both.
 //!
-//! A script can't change the copy. Only a struct's fields are accessors yet,
+//! A script can't change the value. Only a struct's fields are accessors yet,
 //! not those of tuples, tuple structs and enums, nor the items of lists,
 //! arrays, maps and sets.
 
@@ -31,9 +35,13 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use bevy::ecs::component::ComponentId;
+use bevy::ecs::world::World;
 use bevy::reflect::{PartialReflect, Reflect, ReflectRef, TypeInfo};
 use bevy::utils::TypeIdHashMap;
 use dust_v8::{Class, Error, Exception, Members, Scope, Value};
+
+use crate::Scoped;
 
 /// A reflected value, for scripts: a host object that holds a copy of it.
 pub(crate) struct Reflected(Box<dyn PartialReflect>);
@@ -45,45 +53,146 @@ impl Reflected {
     }
 }
 
-/// The classes of reflected values, by their types, each made the first time
-/// a value of its type is made, in the runtime of the scope that makes it.
-/// One runtime's, as a class can be used only in the runtime that made it. A
-/// type's `TypeId` is a hash already, so the map doesn't hash it again.
+/// A resource's handle, for scripts: a host object that reads the resource
+/// from the world each time.
+pub(crate) struct ResourceRef {
+    world: Rc<Scoped<World>>,
+    ty: ResourceType,
+}
+
+/// A resource's type, for reading the resource through reflection.
+pub(crate) struct ResourceType {
+    pub(crate) id: ComponentId,
+    /// Casts a pointer to the resource to a `dyn Reflect`
+    /// ([`ReflectFromPtr::raw_pointer_cast`](bevy::reflect::ReflectFromPtr::raw_pointer_cast)).
+    pub(crate) cast: fn(*mut ()) -> *mut dyn Reflect,
+    pub(crate) info: &'static TypeInfo,
+}
+
+/// The Rust value of a reflected type's host objects: a copy ([`Reflected`])
+/// or a resource's handle ([`ResourceRef`]). Each has classes of its own, as
+/// a class's members are for one Rust type, which keeps a copy's reads free
+/// of a handle's.
+trait Source: Sized + 'static {
+    /// The classes of the host objects that hold `Self`, in `classes`.
+    fn classes(classes: &Classes) -> &RefCell<TypeIdHashMap<Rc<Class>>>;
+
+    /// Runs `f` with the value, or returns what to throw if it can't be read.
+    /// Scripts can't use the world while `f` runs.
+    fn with<R>(&self, f: impl FnOnce(&dyn PartialReflect) -> R) -> Result<R, Error>;
+
+    /// Declares `equals(other)`.
+    fn equals(members: &mut Members<Self>);
+}
+
+impl Source for Reflected {
+    fn classes(classes: &Classes) -> &RefCell<TypeIdHashMap<Rc<Class>>> {
+        &classes.copies
+    }
+
+    #[inline(always)]
+    fn with<R>(&self, f: impl FnOnce(&dyn PartialReflect) -> R) -> Result<R, Error> {
+        Ok(f(&*self.0))
+    }
+
+    fn equals(members: &mut Members<Reflected>) {
+        members.method("equals", |this: &Reflected, other: &Reflected| {
+            this.0.reflect_partial_eq(&*other.0).unwrap_or(false)
+        });
+    }
+}
+
+impl Source for ResourceRef {
+    fn classes(classes: &Classes) -> &RefCell<TypeIdHashMap<Rc<Class>>> {
+        &classes.resources
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&dyn PartialReflect) -> R) -> Result<R, Error> {
+        self.world
+            .with(|world| {
+                let ptr = world
+                    .get_resource_by_id(self.ty.id)
+                    .ok_or(Error::TypeError(Cow::Borrowed(
+                        "the resource isn't in the world",
+                    )))?;
+                // SAFETY: `cast` is for the resource's type ([`resource`]).
+                let value = unsafe { &*(self.ty.cast)(ptr.as_ptr().cast_mut().cast()) };
+                Ok(f(value.as_partial_reflect()))
+            })
+            .map_err(Error::from)?
+    }
+
+    fn equals(members: &mut Members<ResourceRef>) {
+        members.js_method("equals", |this: &ResourceRef, cx, mut args| {
+            let other = args.next();
+            let copied;
+            let other: &dyn PartialReflect = if let Some(other) =
+                other.and_then(|other| other.as_host::<Reflected>(cx))
+            {
+                &*other.0
+            } else if let Some(other) = other.and_then(|other| other.as_host::<ResourceRef>(cx)) {
+                // Copied first, as reading both resources at once would
+                // borrow the world twice.
+                copied = other
+                    .with(copy)
+                    .map_err(|error| error.to_exception(cx))?
+                    .map_err(|message| cx.type_error(&message))?;
+                &*copied
+            } else {
+                return Err(cx.type_error("argument 1 isn't a reflected value"));
+            };
+            let equal = this
+                .with(|this| this.reflect_partial_eq(other))
+                .map_err(|error| error.to_exception(cx))?;
+            Ok(cx.boolean(equal.unwrap_or(false)))
+        });
+    }
+}
+
+/// The classes of reflected values, and of resources' handles, by their
+/// types, each made the first time an object of it is made, in the runtime of
+/// the scope that makes it. One runtime's, as a class can be used only in the
+/// runtime that made it. A type's `TypeId` is a hash already, so the maps
+/// don't hash it again.
 #[derive(Default)]
-pub(crate) struct Classes(RefCell<TypeIdHashMap<Rc<Class>>>);
+pub(crate) struct Classes {
+    copies: RefCell<TypeIdHashMap<Rc<Class>>>,
+    resources: RefCell<TypeIdHashMap<Rc<Class>>>,
+}
 
 impl Classes {
-    /// The class of the values of the type `ty`, which is `value`'s, made the
-    /// first time.
-    fn get<'s>(
+    /// The class of the type `ty`'s host objects that hold `S`, made the first
+    /// time, from the type's `info`.
+    fn get<'s, S: Source>(
         self: &Rc<Self>,
         cx: &mut Scope<'s, '_>,
         ty: TypeId,
-        value: &dyn PartialReflect,
+        info: impl FnOnce() -> Option<&'static TypeInfo>,
     ) -> Result<Rc<Class>, Exception<'s>> {
-        if let Some(class) = self.0.borrow().get(&ty) {
+        if let Some(class) = S::classes(self).borrow().get(&ty) {
             return Ok(class.clone());
         }
-        let Some(info) = value.get_represented_type_info() else {
+        let Some(info) = info() else {
             return Err(cx.type_error("no type information available"));
         };
-        let class = Rc::new(self.declare(cx, info));
-        self.0.borrow_mut().insert(ty, class.clone());
+        let class = Rc::new(self.declare::<S>(cx, info));
+        S::classes(self).borrow_mut().insert(ty, class.clone());
         Ok(class)
     }
 
-    /// A new class of the values of the type `info` describes, with its
-    /// members.
-    fn declare(self: &Rc<Self>, cx: &mut Scope, info: &'static TypeInfo) -> Class {
+    /// A new class of the type `info` describes, of host objects that hold
+    /// `S`, with its members.
+    fn declare<S: Source>(self: &Rc<Self>, cx: &mut Scope, info: &'static TypeInfo) -> Class {
         let path = info.type_path_table();
         let name = path.ident().unwrap_or(path.short_path());
-        cx.class::<Reflected>(name, |members| {
-            members.js_method("toString", |this: &Reflected, cx, _| {
-                cx.string(&format!("{:?}", this.0))
+        cx.class::<S>(name, |members| {
+            members.js_method("toString", |this: &S, cx, _| {
+                match this.with(|value| format!("{value:?}")) {
+                    Ok(text) => cx.string(&text),
+                    Err(error) => Err(error.to_exception(cx)),
+                }
             });
-            members.method("equals", |this: &Reflected, other: &Reflected| {
-                this.0.reflect_partial_eq(&*other.0).unwrap_or(false)
-            });
+            S::equals(members);
             if let TypeInfo::Struct(info) = info {
                 for (index, field) in info.iter().enumerate() {
                     self.field(members, field.name(), field.type_id(), index);
@@ -95,9 +204,9 @@ impl Classes {
     /// Declares the accessor of the field `index` of a struct, named `name`,
     /// whose type is `ty`: a typed getter if its type is a boolean or a
     /// number.
-    fn field(
+    fn field<S: Source>(
         self: &Rc<Self>,
-        members: &mut Members<Reflected>,
+        members: &mut Members<S>,
         name: &str,
         ty: TypeId,
         index: usize,
@@ -107,8 +216,14 @@ impl Classes {
         macro_rules! typed {
             ($($field:ty => $js:ty: |$value:ident| $convert:expr),* $(,)?) => {$(
                 if ty == TypeId::of::<$field>() {
-                    members.getter(name, move |this: &Reflected| -> Result<$js, Error> {
-                        let $value = typed_field::<$field>(this, index)?;
+                    members.getter(name, move |this: &S| -> Result<$js, Error> {
+                        let $value = this
+                            .with(|value| {
+                                struct_field(value, index)
+                                    .and_then(|field| field.try_downcast_ref::<$field>())
+                                    .copied()
+                            })?
+                            .ok_or(MISSING_FIELD)?;
                         $convert
                     });
                     return;
@@ -131,18 +246,23 @@ impl Classes {
             usize => f64: |value| usize_to_number(value).map_err(range_error),
         }
         let classes = self.clone();
-        members.js_getter(name, move |this: &Reflected, cx| {
-            let Some(field) = struct_field(&*this.0, index) else {
-                return Err(cx.type_error(MISSING_FIELD));
-            };
-            to_js(cx, &classes, field)
+        members.js_getter(name, move |this: &S, cx| {
+            let field = this
+                .with(|value| struct_field(value, index).map(|field| to_js(cx, &classes, field)));
+            match field {
+                Ok(Some(field)) => field,
+                Ok(None) => Err(MISSING_FIELD.to_exception(cx)),
+                Err(error) => Err(error.to_exception(cx)),
+            }
         });
     }
 }
 
 /// What reading a field the value doesn't have throws, as a dynamic value can
 /// lack a field of the type it represents.
-const MISSING_FIELD: &str = "the value doesn't have this field of its type";
+const MISSING_FIELD: Error = Error::TypeError(Cow::Borrowed(
+    "the value doesn't have this field of its type",
+));
 
 /// The field `index` of `value`, if it's a struct.
 fn struct_field(value: &dyn PartialReflect, index: usize) -> Option<&dyn PartialReflect> {
@@ -152,12 +272,32 @@ fn struct_field(value: &dyn PartialReflect, index: usize) -> Option<&dyn Partial
     }
 }
 
-/// The field `index` of a struct, a `T`.
-fn typed_field<T: Reflect + Copy>(this: &Reflected, index: usize) -> Result<T, Error> {
-    struct_field(&*this.0, index)
-        .and_then(|field| field.try_downcast_ref::<T>())
-        .copied()
-        .ok_or(Error::TypeError(Cow::Borrowed(MISSING_FIELD)))
+/// A resource's handle, a [`ResourceRef`] of a class of its type, which reads
+/// it from `world` each time.
+///
+/// # Safety
+///
+/// `ty.cast` must be for the type of the resource `ty.id` identifies, in any
+/// world `world` holds.
+pub(crate) unsafe fn resource<'s>(
+    cx: &mut Scope<'s, '_>,
+    classes: &Rc<Classes>,
+    world: Rc<Scoped<World>>,
+    ty: ResourceType,
+) -> Result<Value<'s>, Exception<'s>> {
+    let info = ty.info;
+    let class = classes.get::<ResourceRef>(cx, info.type_id(), || Some(info))?;
+    Ok(cx.instance(&class, ResourceRef { world, ty }))
+}
+
+/// A copy of `value`, or what copying it throws.
+fn copy(value: &dyn PartialReflect) -> Result<Box<dyn PartialReflect>, String> {
+    match value.reflect_clone() {
+        Ok(copy) => Ok(copy.into_partial_reflect()),
+        Err(_) => value
+            .to_dynamic()
+            .map_err(|error| format!("{} can't be copied: {error}", value.reflect_type_path())),
+    }
 }
 
 /// `value` as a JavaScript value: a boolean, number, BigInt or string, if
@@ -186,16 +326,8 @@ pub(crate) fn to_js<'s>(
             None => return Err(cx.type_error("no type information available")),
         },
     };
-    let class = classes.get(cx, ty, value)?;
-    let copy = match value.reflect_clone() {
-        Ok(copy) => copy.into_partial_reflect(),
-        Err(_) => value.to_dynamic().map_err(|error| {
-            cx.type_error(&format!(
-                "{} can't be copied: {error}",
-                value.reflect_type_path()
-            ))
-        })?,
-    };
+    let class = classes.get::<Reflected>(cx, ty, || value.get_represented_type_info())?;
+    let copy = copy(value).map_err(|message| cx.type_error(&message))?;
     Ok(cx.instance(&class, Reflected(copy)))
 }
 

@@ -5,13 +5,12 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use bevy::ecs::entity::Entity;
+use bevy::ecs::reflect::AppTypeRegistry;
+use bevy::reflect::ReflectFromPtr;
 use dust_v8::{Error, Exception, Members, Scope};
 
 use crate::Scoped;
-use crate::reflect::{self, Classes, Reflected};
-
-/// What a script that uses the world when it isn't available throws.
-const UNAVAILABLE: &str = "the world isn't available here";
+use crate::reflect::{self, Classes, Reflected, ResourceType};
 
 /// The Bevy world, for scripts. Its class is named `World`
 /// ([`JsPlugin`](crate::JsPlugin)), so that a console shows it as `#<World>`.
@@ -26,9 +25,15 @@ const UNAVAILABLE: &str = "the world isn't available here";
 /// - `spawn()`, which spawns an entity without components, and returns it;
 /// - `despawn(entity)`, which despawns `entity`, and returns whether it was
 ///   there to despawn;
-/// - `contains(entity)`, whether `entity` exists.
+/// - `contains(entity)`, whether `entity` exists;
+/// - `resource(name)`, the handle of the resource whose type is named `name`,
+///   by its type path or, if no other registered type has it, its short one
+///   (`"Time<Real>"`), which reads the resource each time a script reads it;
+///   or `null` if the world doesn't have it. Throws a `TypeError` if no type
+///   in the world's `AppTypeRegistry` has the name.
 ///
-/// An entity is a reflected value ([`reflect`]), of the class `Entity`.
+/// An entity is a reflected value ([`reflect`]), of the class `Entity`, and a
+/// resource's handle one of the class of its type.
 pub(crate) struct World {
     /// The world, while Rust sets it.
     scoped: Rc<Scoped<bevy::ecs::world::World>>,
@@ -71,6 +76,21 @@ impl World {
                 .ok_or(Error::TypeError(Cow::Borrowed("not an Entity")))?;
             world.with_typed(|world| world.entities().contains(entity))
         });
+        members.js_method("resource", |world, cx, mut args| {
+            let Some(name) = args.next().and_then(|name| name.as_string(cx)) else {
+                return Err(cx.type_error("not a type's name"));
+            };
+            match world.with(cx, |world| find_resource(world, &name))? {
+                // SAFETY: `find_resource` returns the cast of the resource's
+                // own type, and a `ComponentId` identifies one type in any
+                // world.
+                Ok(Some(ty)) => unsafe {
+                    reflect::resource(cx, &world.classes, world.scoped.clone(), ty)
+                },
+                Ok(None) => Ok(cx.null()),
+                Err(message) => Err(cx.type_error(&message)),
+            }
+        });
     }
 
     /// Runs `f` with the world, or throws if it isn't available.
@@ -79,16 +99,54 @@ impl World {
         cx: &mut Scope<'s, '_>,
         f: impl FnOnce(&mut bevy::ecs::world::World) -> R,
     ) -> Result<R, Exception<'s>> {
-        self.scoped
-            .with(f)
-            .ok_or_else(|| cx.type_error(UNAVAILABLE))
+        self.with_typed(f).map_err(|error| error.to_exception(cx))
     }
 
     /// Runs `f` with the world, or throws if it isn't available, from a typed
     /// member, which has no scope.
     fn with_typed<R>(&self, f: impl FnOnce(&mut bevy::ecs::world::World) -> R) -> Result<R, Error> {
-        self.scoped
-            .with(f)
-            .ok_or(Error::TypeError(Cow::Borrowed(UNAVAILABLE)))
+        Ok(self.scoped.with(f)?)
     }
+}
+
+/// The type of the resource whose type is named `name`, as `resource(name)`
+/// looks it up, or `None` if the world doesn't have the resource; or what to
+/// throw if no type has the name.
+fn find_resource(
+    world: &bevy::ecs::world::World,
+    name: &str,
+) -> Result<Option<ResourceType>, String> {
+    let Some(registry) = world.get_resource::<AppTypeRegistry>() else {
+        return Err("the world has no type registry".to_owned());
+    };
+    let registry = registry.read();
+    let registration = registry
+        .get_with_type_path(name)
+        .or_else(|| registry.get_with_short_type_path(name));
+    let Some(registration) = registration else {
+        return Err(if registry.is_ambiguous(name) {
+            format!("more than one type is named {name}; name it by its type path")
+        } else {
+            format!("no type named {name} is registered")
+        });
+    };
+    let ty = registration.type_id();
+    // A registration can hold another type's `ReflectFromPtr`.
+    let Some(from_ptr) = registration
+        .data::<ReflectFromPtr>()
+        .filter(|from_ptr| from_ptr.type_id() == ty)
+    else {
+        return Err(format!("{name} can't be read through reflection"));
+    };
+    let Some(id) = world.components().get_id(ty) else {
+        return Ok(None);
+    };
+    if world.get_resource_by_id(id).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ResourceType {
+        id,
+        cast: from_ptr.raw_pointer_cast(),
+        info: registration.type_info(),
+    }))
 }

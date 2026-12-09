@@ -26,12 +26,20 @@ const ENTITIES: u32 = 100;
 /// Iterations before timing, for V8 to optimize the loop.
 const WARMUPS: u32 = 5;
 
+/// The resource the resource benchmarks read.
+#[derive(Resource, Reflect)]
+struct Sample {
+    x: f32,
+}
+
 /// Times `expression`, read `READS` times an iteration, in a console of its
-/// own, whose world has `ENTITIES` entities, after the line `setup` runs.
+/// own, whose world has `ENTITIES` entities and a `Sample`, after the line
+/// `setup` runs.
 fn bench(b: &mut Bencher, setup: &str, expression: &str) {
     let mut app = App::new();
-    app.add_plugins(JsPlugin);
+    app.add_plugins(JsPlugin).register_type::<Sample>();
     let world = app.world_mut();
+    world.insert_resource(Sample { x: 1.5 });
     let existing = world.query::<Entity>().iter(world).count() as u32;
     for _ in existing..ENTITIES {
         world.spawn_empty();
@@ -90,4 +98,17 @@ fn despawn_missing(b: &mut Bencher) {
 #[bench]
 fn spawn_despawn(b: &mut Bencher) {
     bench(b, "", "world.despawn(world.spawn())");
+}
+
+/// A typed field of a resource's handle, which reads the resource from the
+/// world each time.
+#[bench]
+fn resource_field(b: &mut Bencher) {
+    bench(b, "var r = world.resource('Sample')", "r.x");
+}
+
+/// Looking a resource up by its type's name, and reading a field.
+#[bench]
+fn resource_lookup(b: &mut Bencher) {
+    bench(b, "", "world.resource('Sample').x");
 }

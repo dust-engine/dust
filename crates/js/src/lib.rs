@@ -180,16 +180,29 @@ impl<T> Scoped<T> {
         f()
     }
 
-    /// Runs `f` with the value set, or returns `None` if none is. The
-    /// value is taken out while `f` runs, so that a `with` inside `f` gets
-    /// `None` rather than a second `&mut T`.
-    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-        let mut value = self.0.take()?;
+    /// Runs `f` with the value set, or returns [`WorldUnavailable`] if none
+    /// is. The value is taken out while `f` runs, so that a `with` inside `f`
+    /// gets `WorldUnavailable` rather than a second `&mut T`.
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Result<R, WorldUnavailable> {
+        let mut value = self.0.take().ok_or(WorldUnavailable)?;
         let _restore = Restore(&self.0, Some(value));
         // SAFETY: `set` borrows the value for as long as it's set, and it's
         // taken out of the `Cell` while `f` has it, so `f`'s is its only
         // reference.
-        Some(f(unsafe { value.as_mut() }))
+        Ok(f(unsafe { value.as_mut() }))
+    }
+}
+
+/// What [`Scoped::with`] returns while no value is available: none is set,
+/// or it's borrowed already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorldUnavailable;
+
+/// The `TypeError` a script that uses the world while it isn't available
+/// throws.
+impl From<WorldUnavailable> for dust_v8::Error {
+    fn from(_: WorldUnavailable) -> dust_v8::Error {
+        dust_v8::Error::TypeError(std::borrow::Cow::Borrowed("the world isn't available here"))
     }
 }
 
@@ -355,6 +368,110 @@ mod tests {
         assert_eq!(world.query::<&Marked>().iter(world).count(), 0);
     }
 
+    #[derive(Resource, Reflect)]
+    struct Score {
+        points: u32,
+        ratio: f32,
+        name: String,
+        owner: Entity,
+    }
+
+    #[derive(Resource, Reflect)]
+    struct Absent;
+
+    mod first {
+        #[derive(bevy::prelude::Reflect)]
+        pub struct Twin;
+    }
+
+    mod second {
+        #[derive(bevy::prelude::Reflect)]
+        pub struct Twin;
+    }
+
+    /// A resource's handle reads the resource from the world each time, while
+    /// the world has it, in later calls too.
+    #[test]
+    fn scripts_read_resources() {
+        let mut app = App::new();
+        app.add_plugins(JsPlugin)
+            .register_type::<Score>()
+            .register_type::<Absent>()
+            .register_type::<first::Twin>()
+            .register_type::<second::Twin>();
+        let world = app.world_mut();
+        let owner = world.spawn_empty().id();
+        world.insert_resource(Score {
+            points: 3,
+            ratio: 0.5,
+            name: "hi".to_owned(),
+            owner,
+        });
+        let eval = eval_console_command;
+        assert_eq!(
+            eval(world, "var s = world.resource('Score'); s").unwrap(),
+            "[object Score]"
+        );
+        assert_eq!(
+            eval(world, "[s.points, s.ratio, s.name, s.owner].join()").unwrap(),
+            format!("3,0.5,hi,{owner}")
+        );
+        world.resource_mut::<Score>().points = 9;
+        let hot = "(function () { let sum = 0; for (let i = 0; i < 100000; i++) \
+                   sum += s.points; return sum; })()";
+        assert_eq!(eval(world, hot).unwrap(), "900000");
+        assert_eq!(
+            eval(world, "world.resource('dust_js::tests::Score').points").unwrap(),
+            "9"
+        );
+        assert!(eval(world, "String(s)").unwrap().contains("points: 9"));
+        assert_eq!(
+            eval(
+                world,
+                "[s.equals(world.resource('Score')), s.equals(s.owner)].join()"
+            )
+            .unwrap(),
+            "true,false"
+        );
+        assert_eq!(eval(world, "world.resource('Absent')").unwrap(), "null");
+        for (source, thrown) in [
+            (
+                "world.resource('Nothing')",
+                "no type named Nothing is registered",
+            ),
+            (
+                "world.resource('Twin')",
+                "more than one type is named Twin; name it by its type path",
+            ),
+            ("world.resource(1)", "not a type's name"),
+        ] {
+            assert_eq!(
+                eval(world, source).unwrap_err(),
+                format!("TypeError: {thrown}"),
+                "{source}"
+            );
+        }
+
+        let score = world.remove_resource::<Score>().unwrap();
+        let removed = "TypeError: the resource isn't in the world";
+        assert_eq!(eval(world, "s.points").unwrap_err(), removed);
+        assert_eq!(eval(world, "s.name").unwrap_err(), removed);
+        assert_eq!(eval(world, "world.resource('Score')").unwrap(), "null");
+        world.insert_resource(score);
+        assert_eq!(eval(world, "s.points").unwrap(), "9");
+
+        let mut runtime = world.remove_non_send::<Runtime>().unwrap();
+        let console = world.remove_non_send::<Console>().unwrap();
+        assert_eq!(
+            runtime
+                .enter(&console.context, |cx| cx.eval("s.points"))
+                .unwrap_err(),
+            "TypeError: the world isn't available here"
+        );
+        world.insert_non_send(console);
+        world.insert_non_send(runtime);
+    }
+
     /// The runtime keeps the classes of reflected values: the entities of
     /// later calls are of the same class.
     #[test]
@@ -433,7 +550,7 @@ mod tests {
     #[test]
     fn borrows_one_at_a_time() {
         let scoped = Scoped::default();
-        assert_eq!(scoped.with(|value: &mut i32| *value), None);
+        assert_eq!(scoped.with(|value: &mut i32| *value), Err(WorldUnavailable));
         let mut value = 1;
         scoped.set(&mut value, || {
             assert_eq!(
@@ -441,11 +558,11 @@ mod tests {
                     *value += 1;
                     scoped.with(|_| ())
                 }),
-                Some(None)
+                Ok(Err(WorldUnavailable))
             );
-            assert_eq!(scoped.with(|value| *value), Some(2));
+            assert_eq!(scoped.with(|value| *value), Ok(2));
         });
-        assert_eq!(scoped.with(|value| *value), None);
+        assert_eq!(scoped.with(|value| *value), Err(WorldUnavailable));
         assert_eq!(value, 2);
     }
 
@@ -457,9 +574,9 @@ mod tests {
         let (mut outer, mut inner) = (1, 2);
         scoped.set(&mut outer, || {
             scoped.set(&mut inner, || {
-                assert_eq!(scoped.with(|value| *value), Some(2))
+                assert_eq!(scoped.with(|value| *value), Ok(2))
             });
-            assert_eq!(scoped.with(|value| *value), Some(1));
+            assert_eq!(scoped.with(|value| *value), Ok(1));
         });
     }
 
@@ -472,12 +589,12 @@ mod tests {
             scoped.set(&mut value, || panic!("in the set"))
         }));
         assert!(panicked.is_err());
-        assert_eq!(scoped.with(|value: &mut i32| *value), None);
+        assert_eq!(scoped.with(|value: &mut i32| *value), Err(WorldUnavailable));
         scoped.set(&mut value, || {
             let panicked =
                 panic::catch_unwind(AssertUnwindSafe(|| scoped.with(|_| panic!("in the with"))));
             assert!(panicked.is_err());
-            assert_eq!(scoped.with(|value| *value), Some(1));
+            assert_eq!(scoped.with(|value| *value), Ok(1));
         });
     }
 }
