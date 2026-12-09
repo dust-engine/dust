@@ -25,10 +25,10 @@
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use bevy::reflect::{PartialReflect, Reflect, ReflectRef, TypeInfo};
+use bevy::utils::TypeIdHashMap;
 use dust_v8::{Class, Error, Exception, Members, Scope, Value};
 
 /// A reflected value, for scripts: a host object that holds a copy of it.
@@ -43,19 +43,29 @@ impl Reflected {
 
 /// The classes of reflected values, by their types, each made the first time
 /// a value of its type is made, in the runtime of the scope that makes it.
-/// One runtime's, as a class can be used only in the runtime that made it.
+/// One runtime's, as a class can be used only in the runtime that made it. A
+/// type's `TypeId` is a hash already, so the map doesn't hash it again.
 #[derive(Default)]
-pub(crate) struct Classes(RefCell<HashMap<TypeId, Rc<Class>>>);
+pub(crate) struct Classes(RefCell<TypeIdHashMap<Rc<Class>>>);
 
 impl Classes {
-    /// The class of the values of the type `info` describes.
-    fn get(self: &Rc<Self>, cx: &mut Scope, info: &'static TypeInfo) -> Rc<Class> {
-        if let Some(class) = self.0.borrow().get(&info.type_id()) {
-            return class.clone();
+    /// The class of the values of the type `ty`, which is `value`'s, made the
+    /// first time.
+    fn get<'s>(
+        self: &Rc<Self>,
+        cx: &mut Scope<'s, '_>,
+        ty: TypeId,
+        value: &dyn PartialReflect,
+    ) -> Result<Rc<Class>, Exception<'s>> {
+        if let Some(class) = self.0.borrow().get(&ty) {
+            return Ok(class.clone());
         }
+        let Some(info) = value.get_represented_type_info() else {
+            return Err(cx.type_error("no type information available"));
+        };
         let class = Rc::new(self.declare(cx, info));
-        self.0.borrow_mut().insert(info.type_id(), class.clone());
-        class
+        self.0.borrow_mut().insert(ty, class.clone());
+        Ok(class)
     }
 
     /// A new class of the values of the type `info` describes, with its
@@ -153,22 +163,32 @@ pub(crate) fn to_js<'s>(
     classes: &Rc<Classes>,
     value: &dyn PartialReflect,
 ) -> Result<Value<'s>, Exception<'s>> {
-    if let Some(primitive) = value
-        .try_as_reflect()
-        .and_then(|value| primitive(cx, value.as_any()))
-    {
-        return primitive;
-    }
-    let Some(info) = value.get_represented_type_info() else {
-        return Err(cx.type_error("the value has no type"));
+    // The value's type: its own, if it's a `Reflect`, as all but dynamic
+    // values are, which may be a primitive's; or else the type it represents.
+    let ty = match value.try_as_reflect() {
+        Some(value) => {
+            let value: &dyn Any = value;
+            let ty = value.type_id();
+            if let Some(primitive) = primitive(cx, ty, value) {
+                return primitive;
+            }
+            ty
+        }
+        None => match value.get_represented_type_info() {
+            Some(info) => info.type_id(),
+            None => return Err(cx.type_error("no type information available")),
+        },
     };
+    let class = classes.get(cx, ty, value)?;
     let copy = match value.reflect_clone() {
         Ok(copy) => copy.into_partial_reflect(),
         Err(_) => value.to_dynamic().map_err(|error| {
-            cx.type_error(&format!("{} can't be copied: {error}", info.type_path()))
+            cx.type_error(&format!(
+                "{} can't be copied: {error}",
+                value.reflect_type_path()
+            ))
         })?,
     };
-    let class = classes.get(cx, info);
     Ok(cx.instance(&class, Reflected(copy)))
 }
 
@@ -176,49 +196,42 @@ pub(crate) fn to_js<'s>(
 /// between it and its negation.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-/// `value` as a JavaScript boolean, number, BigInt or string, if it's one,
-/// such as an `f32` or a `String`.
+/// `value`, whose type is `ty`, as a JavaScript boolean, number, BigInt or
+/// string, if it's one, such as an `f32` or a `String`. It compares `ty` with
+/// each of theirs, rather than downcasting `value` to each, as each downcast
+/// calls through the vtable for the value's type.
 fn primitive<'s>(
     cx: &mut Scope<'s, '_>,
+    ty: TypeId,
     value: &dyn Any,
 ) -> Option<Result<Value<'s>, Exception<'s>>> {
-    // The type, once, as each `downcast_ref` calls through the vtable for it.
-    let ty = value.type_id();
-    /// Converts the value with `$convert` if it's a `$type`.
+    /// Converts `$value`, a `&$type`, with `$convert`, if `ty` is `$type`.
     macro_rules! convert {
         ($($type:ty => |$value:ident| $convert:expr),* $(,)?) => {$(
             if ty == TypeId::of::<$type>() {
-                let $value = *value.downcast_ref::<$type>().unwrap();
-                return Some(Ok($convert));
+                let $value = value.downcast_ref::<$type>().expect("`ty` is its type");
+                return Some($convert);
             }
         )*};
     }
     convert! {
-        bool => |value| cx.boolean(value),
-        f32 => |value| cx.number(f64::from(value)),
-        f64 => |value| cx.number(value),
-        i8 => |value| cx.number(f64::from(value)),
-        i16 => |value| cx.number(f64::from(value)),
-        i32 => |value| cx.number(f64::from(value)),
-        u8 => |value| cx.number(f64::from(value)),
-        u16 => |value| cx.number(f64::from(value)),
-        u32 => |value| cx.number(f64::from(value)),
-        i64 => |value| i64_to_js(cx, value),
-        isize => |value| i64_to_js(cx, value as i64),
-        u64 => |value| u64_to_js(cx, value),
-        usize => |value| u64_to_js(cx, value as u64),
-    }
-    if let Some(value) = value.downcast_ref::<String>() {
-        return Some(cx.string(value));
-    }
-    if let Some(value) = value.downcast_ref::<&'static str>() {
-        return Some(cx.string(value));
-    }
-    if let Some(value) = value.downcast_ref::<Cow<'static, str>>() {
-        return Some(cx.string(value));
-    }
-    if let Some(value) = value.downcast_ref::<char>() {
-        return Some(cx.string(value.encode_utf8(&mut [0; 4])));
+        bool => |value| Ok(cx.boolean(*value)),
+        f32 => |value| Ok(cx.number(f64::from(*value))),
+        f64 => |value| Ok(cx.number(*value)),
+        i8 => |value| Ok(cx.number(f64::from(*value))),
+        i16 => |value| Ok(cx.number(f64::from(*value))),
+        i32 => |value| Ok(cx.number(f64::from(*value))),
+        u8 => |value| Ok(cx.number(f64::from(*value))),
+        u16 => |value| Ok(cx.number(f64::from(*value))),
+        u32 => |value| Ok(cx.number(f64::from(*value))),
+        i64 => |value| Ok(i64_to_js(cx, *value)),
+        isize => |value| Ok(i64_to_js(cx, *value as i64)),
+        u64 => |value| Ok(u64_to_js(cx, *value)),
+        usize => |value| Ok(u64_to_js(cx, *value as u64)),
+        String => |value| cx.string(value),
+        &'static str => |value| cx.string(value),
+        Cow<'static, str> => |value| cx.string(value),
+        char => |value| cx.string(value.encode_utf8(&mut [0; 4])),
     }
     None
 }
