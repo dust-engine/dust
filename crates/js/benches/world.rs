@@ -108,6 +108,13 @@ fn resource_field(b: &mut Bencher) {
     bench(b, "var r = world.resource('Sample')", "r.x");
 }
 
+/// A typed setter of a resource's handle, which changes the resource in the
+/// world each time.
+#[bench]
+fn resource_set(b: &mut Bencher) {
+    bench(b, "var r = world.resource('Sample')", "(r.x = i)");
+}
+
 /// Looking a resource up by its type's name, and reading a field.
 #[bench]
 fn resource_lookup(b: &mut Bencher) {

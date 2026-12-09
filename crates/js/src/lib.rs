@@ -572,6 +572,130 @@ mod tests {
         world.insert_non_send(runtime);
     }
 
+    #[derive(Resource, Reflect)]
+    struct Settings {
+        volume: f32,
+        level: u8,
+        offset: i32,
+        enabled: bool,
+        seed: u64,
+        count: usize,
+        title: String,
+        key: char,
+        owner: Entity,
+    }
+
+    /// A resource's handle changes the resource's fields, converting the
+    /// values assigned to their types, and marks it changed.
+    #[test]
+    fn scripts_change_resources() {
+        let mut app = App::new();
+        app.add_plugins(JsPlugin).register_type::<Settings>();
+        let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
+        let owner = world.spawn_empty().id();
+        world.insert_resource(Settings {
+            volume: 1.0,
+            level: 1,
+            offset: 0,
+            enabled: true,
+            seed: 0,
+            count: 0,
+            title: String::new(),
+            key: 'a',
+            owner,
+        });
+        let eval = eval_console_command;
+        eval(
+            world,
+            "var t = world.resource('Settings'); var e = world.spawn()",
+        )
+        .unwrap();
+        world.clear_trackers();
+        eval(
+            world,
+            "t.volume = 0.25; t.level = 200; t.offset = -7; t.enabled = false; \
+             t.seed = 12345678901234567890n; t.count = 42; t.title = 'new'; t.key = 'k'; \
+             t.owner = e",
+        )
+        .unwrap();
+        assert!(world.is_resource_changed::<Settings>());
+        let spawned = eval(world, "String(e)").unwrap();
+        let settings = world.resource::<Settings>();
+        assert_eq!(
+            (
+                settings.volume,
+                settings.level,
+                settings.offset,
+                settings.enabled,
+                settings.seed,
+                settings.count,
+                settings.title.as_str(),
+                settings.key,
+                settings.owner.to_string()
+            ),
+            (
+                0.25,
+                200,
+                -7,
+                false,
+                12345678901234567890,
+                42,
+                "new",
+                'k',
+                spawned
+            )
+        );
+
+        // A value that doesn't convert throws, and leaves the resource
+        // unchanged.
+        world.clear_trackers();
+        for (source, thrown) in [
+            (
+                "t.level = 300",
+                "RangeError: 300 isn't a safe integer that u8 holds",
+            ),
+            (
+                "t.offset = 1.5",
+                "RangeError: 1.5 isn't a safe integer that i32 holds",
+            ),
+            (
+                "t.count = 2 ** 53",
+                "RangeError: 9007199254740992 isn't a safe integer that usize holds",
+            ),
+            ("t.seed = 1", "TypeError: not a BigInt"),
+            (
+                "t.seed = -1n",
+                "RangeError: the BigInt isn't one that a u64 holds",
+            ),
+            ("t.title = 5", "TypeError: not a string"),
+            ("t.key = 'ab'", "TypeError: not a string of one character"),
+            ("t.owner = t", "TypeError: not a value of the field's type"),
+        ] {
+            assert_eq!(first_line(eval(world, source)), thrown, "{source}");
+        }
+        assert!(!world.is_resource_changed::<Settings>());
+        assert_eq!(world.resource::<Settings>().level, 200);
+
+        // Typed setters convert and throw the same from optimized code.
+        let hot = "(function () { for (let i = 0; i < 100000; i++) t.volume = i; \
+                   return t.volume; })()";
+        assert_eq!(eval(world, hot).unwrap(), "99999");
+        let hot = "(function () { for (let i = 0; i < 100000; i++) t.level = i % 256; \
+                   for (let i = 0; i < 100000; i++) t.level = i; })()";
+        assert_eq!(
+            first_line(eval(world, hot)),
+            "RangeError: 256 isn't a safe integer that u8 holds"
+        );
+        assert_eq!(world.resource::<Settings>().level, 255);
+
+        world.remove_resource::<Settings>();
+        assert_eq!(
+            first_line(eval(world, "t.volume = 1")),
+            "TypeError: the resource isn't in the world"
+        );
+    }
+
     /// The runtime keeps the classes of reflected values: the entities of
     /// later calls are of the same class.
     #[test]

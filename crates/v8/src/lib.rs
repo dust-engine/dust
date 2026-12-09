@@ -172,6 +172,24 @@ pub struct Object<'s>(v8::Local<'s, v8::Object>);
 #[derive(Clone, Copy)]
 pub struct Array<'s>(v8::Local<'s, v8::Array>);
 
+/// A JavaScript BigInt, for as long as the [`Scope`] it came from.
+#[derive(Clone, Copy)]
+pub struct BigInt<'s>(v8::Local<'s, v8::BigInt>);
+
+impl BigInt<'_> {
+    /// The BigInt as an `i64`, if one holds it.
+    pub fn to_i64(self) -> Option<i64> {
+        let (value, lossless) = self.0.i64_value();
+        lossless.then_some(value)
+    }
+
+    /// The BigInt as a `u64`, if one holds it.
+    pub fn to_u64(self) -> Option<u64> {
+        let (value, lossless) = self.0.u64_value();
+        lossless.then_some(value)
+    }
+}
+
 impl<'s> Value<'s> {
     pub fn is_undefined(self) -> bool {
         self.0.is_undefined()
@@ -202,6 +220,11 @@ impl<'s> Value<'s> {
     /// The value if it's an array, without converting it.
     pub fn as_array(self) -> Option<Array<'s>> {
         v8::Local::<v8::Array>::try_from(self.0).ok().map(Array)
+    }
+
+    /// The value if it's a BigInt, without converting it.
+    pub fn as_bigint(self) -> Option<BigInt<'s>> {
+        v8::Local::<v8::BigInt>::try_from(self.0).ok().map(BigInt)
     }
 
     /// The value if it's a string, without converting it. A lone surrogate

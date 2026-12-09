@@ -80,13 +80,45 @@ impl World {
             let Some(name) = args.next().and_then(|name| name.as_string(cx)) else {
                 return Err(cx.type_error("not a type's name"));
             };
-            match world.with(cx, |world| find_resource(world, &name))? {
-                // SAFETY: `find_resource` returns the cast of the resource's
-                // own type, and a `ComponentId` identifies one type in any
-                // world.
-                Ok(Some(ty)) => unsafe {
-                    reflect::resource(cx, &world.classes, world.scoped.clone(), ty)
-                },
+            let found = world.with(cx, |world| {
+                let Some(registry) = world.get_resource::<AppTypeRegistry>() else {
+                    return Err("the world has no type registry".to_owned());
+                };
+                let registry = registry.read();
+                let registration = registry
+                    .get_with_type_path(&name)
+                    .or_else(|| registry.get_with_short_type_path(&name));
+                let Some(registration) = registration else {
+                    return Err(if registry.is_ambiguous(&name) {
+                        format!("more than one type is named {name}; name it by its type path")
+                    } else {
+                        format!("no type named {name} is registered")
+                    });
+                };
+                let ty = registration.type_id();
+                // A registration can hold another type's `ReflectFromPtr`.
+                let Some(from_ptr) = registration
+                    .data::<ReflectFromPtr>()
+                    .filter(|from_ptr| from_ptr.type_id() == ty)
+                else {
+                    return Err(format!("{name} can't be read through reflection"));
+                };
+                let Some(id) = world.components().get_id(ty) else {
+                    return Ok(None);
+                };
+                if world.get_resource_by_id(id).is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(ResourceType {
+                    id,
+                    cast: from_ptr.raw_pointer_cast(),
+                    info: registration.type_info(),
+                }))
+            })?;
+            match found {
+                // SAFETY: `cast` is the resource's own type's, and a
+                // `ComponentId` identifies one type in any world.
+                Ok(Some(ty)) => unsafe { world.classes.resource(cx, world.scoped.clone(), ty) },
                 Ok(None) => Ok(cx.null()),
                 Err(message) => Err(cx.type_error(&message)),
             }
@@ -107,46 +139,4 @@ impl World {
     fn with_typed<R>(&self, f: impl FnOnce(&mut bevy::ecs::world::World) -> R) -> Result<R, Error> {
         Ok(self.scoped.with(f)?)
     }
-}
-
-/// The type of the resource whose type is named `name`, as `resource(name)`
-/// looks it up, or `None` if the world doesn't have the resource; or what to
-/// throw if no type has the name.
-fn find_resource(
-    world: &bevy::ecs::world::World,
-    name: &str,
-) -> Result<Option<ResourceType>, String> {
-    let Some(registry) = world.get_resource::<AppTypeRegistry>() else {
-        return Err("the world has no type registry".to_owned());
-    };
-    let registry = registry.read();
-    let registration = registry
-        .get_with_type_path(name)
-        .or_else(|| registry.get_with_short_type_path(name));
-    let Some(registration) = registration else {
-        return Err(if registry.is_ambiguous(name) {
-            format!("more than one type is named {name}; name it by its type path")
-        } else {
-            format!("no type named {name} is registered")
-        });
-    };
-    let ty = registration.type_id();
-    // A registration can hold another type's `ReflectFromPtr`.
-    let Some(from_ptr) = registration
-        .data::<ReflectFromPtr>()
-        .filter(|from_ptr| from_ptr.type_id() == ty)
-    else {
-        return Err(format!("{name} can't be read through reflection"));
-    };
-    let Some(id) = world.components().get_id(ty) else {
-        return Ok(None);
-    };
-    if world.get_resource_by_id(id).is_none() {
-        return Ok(None);
-    }
-    Ok(Some(ResourceType {
-        id,
-        cast: from_ptr.raw_pointer_cast(),
-        info: registration.type_info(),
-    }))
 }

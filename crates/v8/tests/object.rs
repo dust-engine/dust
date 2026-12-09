@@ -261,3 +261,27 @@ fn makes_bigints() {
         "bigint -9223372036854775808 18446744073709551615"
     );
 }
+
+/// Rust reads the BigInts scripts pass it as 64-bit integers, those that hold
+/// them.
+#[test]
+fn reads_bigints() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let read = runtime.enter(&context, |cx| {
+        let read = cx.function(|cx, mut args| {
+            let value = argument(cx, &mut args);
+            let text = match value.as_bigint() {
+                Some(bigint) => format!("{:?} {:?}", bigint.to_i64(), bigint.to_u64()),
+                None => "not a BigInt".to_owned(),
+            };
+            cx.string(&text)
+        });
+        cx.set_global("read", read, Access::Writable)?;
+        cx.eval("[read(-1n), read(2n ** 63n), read(2n ** 64n), read(1)].join('; ')")
+    });
+    assert_eq!(
+        read.unwrap(),
+        "Some(-1) None; None Some(9223372036854775808); None None; not a BigInt"
+    );
+}

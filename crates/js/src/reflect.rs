@@ -10,7 +10,7 @@
 //! Any other value becomes a [`Reflected`], a host object that holds a copy of
 //! it, of a class of its type, named for it (`Entity`), and made at runtime
 //! from its [`TypeInfo`] the first time a value of the type is made
-//! ([`Classes`]). A resource's handle ([`resource`]), a [`ResourceRef`], holds
+//! ([`Classes`]). A resource's handle ([`Classes::resource`]), a [`ResourceRef`], holds
 //! no copy, but reads the resource from the world each time a script reads
 //! it, and throws a `TypeError` while the world isn't available or doesn't
 //! have the resource; it has a class of its type too, with the same members,
@@ -26,9 +26,11 @@
 //!   any other value: each conversion makes a new object, so two objects of
 //!   one value aren't `===`. A copy's takes only copies, and a handle's both.
 //!
-//! A script can't change the value. Only a struct's fields are accessors yet,
-//! not those of tuples, tuple structs and enums, nor the items of lists,
-//! arrays, maps and sets.
+//! A script can't change a copy. A handle's accessors have setters, which
+//! convert the value assigned to the field's type ([`Source::setters`]), and
+//! mark the resource changed. Only a struct's fields are accessors yet, not
+//! those of tuples, tuple structs and enums, nor the items of lists, arrays,
+//! maps and sets.
 
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -37,7 +39,8 @@ use std::rc::Rc;
 
 use bevy::ecs::component::ComponentId;
 use bevy::ecs::world::World;
-use bevy::reflect::{PartialReflect, Reflect, ReflectRef, TypeInfo};
+use bevy::reflect::structs::StructInfo;
+use bevy::reflect::{PartialReflect, Reflect, ReflectMut, ReflectRef, TypeInfo};
 use bevy::utils::TypeIdHashMap;
 use dust_v8::{Class, Error, Exception, Members, Scope, Value};
 
@@ -83,6 +86,19 @@ trait Source: Sized + 'static {
 
     /// Declares `equals(other)`.
     fn equals(members: &mut Members<Self>);
+
+    /// Declares the setters of the struct's fields, if scripts can change it.
+    fn setters(members: &mut Members<Self>, info: &'static StructInfo) {
+        let _ = (members, info);
+    }
+}
+
+/// A [`Source`] whose value scripts can change.
+trait SourceMut: Source {
+    /// Runs `f` with the value to change, which marks it changed, or returns
+    /// what to throw if it can't be changed. Scripts can't use the world while
+    /// `f` runs.
+    fn with_mut<R>(&self, f: impl FnOnce(&mut dyn PartialReflect) -> R) -> Result<R, Error>;
 }
 
 impl Source for Reflected {
@@ -115,11 +131,101 @@ impl Source for ResourceRef {
                     .ok_or(Error::TypeError(Cow::Borrowed(
                         "the resource isn't in the world",
                     )))?;
-                // SAFETY: `cast` is for the resource's type ([`resource`]).
+                // SAFETY: `cast` is for the resource's type ([`Classes::resource`]).
                 let value = unsafe { &*(self.ty.cast)(ptr.as_ptr().cast_mut().cast()) };
                 Ok(f(value.as_partial_reflect()))
             })
             .map_err(Error::from)?
+    }
+
+    /// A typed setter for a field of a boolean or a number. Any other field's
+    /// setter converts the value assigned: a string to a `String`, `Cow<str>`
+    /// or `char`, a BigInt to an `i64` or `u64`, and a reflected copy of the
+    /// field's type to itself; and throws a `TypeError` for any other value,
+    /// or a `RangeError` for a BigInt out of the type's range.
+    fn setters(members: &mut Members<ResourceRef>, info: &'static StructInfo) {
+        for (index, field) in info.iter().enumerate() {
+            let (name, ty) = (field.name(), field.type_id());
+            /// A typed setter, which converts the `$js` assigned to a field of
+            /// the type `$field` with `$convert`, for each `$field => $js:
+            /// |value| $convert`.
+            macro_rules! typed {
+                ($($field:ty => $js:ty: |$value:ident| $convert:expr),* $(,)?) => {$(
+                    if ty == TypeId::of::<$field>() {
+                        members.setter(name, move |this: &ResourceRef, $value: $js| -> Result<(), Error> {
+                            let value: $field = $convert?;
+                            with_field_mut(this, index, |field| {
+                                field.try_downcast_mut::<$field>().map(|field| *field = value)
+                            })?
+                            .ok_or(MISSING_FIELD)
+                        });
+                        continue;
+                    }
+                )*};
+            }
+            typed! {
+                bool => bool: |value| Ok::<_, Error>(value),
+                f32 => f32: |value| Ok::<_, Error>(value),
+                f64 => f64: |value| Ok::<_, Error>(value),
+                i8 => f64: |value| number_to_integer(value),
+                i16 => f64: |value| number_to_integer(value),
+                i32 => f64: |value| number_to_integer(value),
+                u8 => f64: |value| number_to_integer(value),
+                u16 => f64: |value| number_to_integer(value),
+                u32 => f64: |value| number_to_integer(value),
+                isize => f64: |value| number_to_integer(value),
+                usize => f64: |value| number_to_integer(value),
+            }
+            members.js_setter(name, move |this: &ResourceRef, cx, value| {
+                /// Applies `$value`, of the field's type, to the field.
+                macro_rules! apply {
+                    ($value:expr) => {
+                        match with_field_mut(this, index, |field| field.try_apply($value)) {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(error)) => Err(cx.type_error(&error.to_string())),
+                            Err(error) => Err(error.to_exception(cx)),
+                        }
+                    };
+                }
+                /// Converts `value` to a `$type` with `$convert`, and applies
+                /// it, if the field is a `$type`.
+                macro_rules! convert {
+                    ($($type:ty => $convert:expr),* $(,)?) => {$(
+                        if ty == TypeId::of::<$type>() {
+                            let converted: $type = $convert;
+                            return apply!(&converted);
+                        }
+                    )*};
+                }
+                convert! {
+                    String => string(cx, value)?,
+                    Cow<'static, str> => Cow::Owned(string(cx, value)?),
+                    char => {
+                        let string = string(cx, value)?;
+                        let mut chars = string.chars();
+                        match (chars.next(), chars.next()) {
+                            (Some(char), None) => char,
+                            _ => return Err(cx.type_error("not a string of one character")),
+                        }
+                    },
+                    i64 => bigint(cx, value)?
+                        .to_i64()
+                        .ok_or_else(|| cx.range_error("the BigInt isn't one that an i64 holds"))?,
+                    u64 => bigint(cx, value)?
+                        .to_u64()
+                        .ok_or_else(|| cx.range_error("the BigInt isn't one that a u64 holds"))?,
+                }
+                match value.as_host::<Reflected>(cx) {
+                    Some(value)
+                        if value.0.get_represented_type_info().map(TypeInfo::type_id)
+                            == Some(ty) =>
+                    {
+                        apply!(&*value.0)
+                    }
+                    _ => Err(cx.type_error("not a value of the field's type")),
+                }
+            });
+        }
     }
 
     fn equals(members: &mut Members<ResourceRef>) {
@@ -146,6 +252,24 @@ impl Source for ResourceRef {
                 .map_err(|error| error.to_exception(cx))?;
             Ok(cx.boolean(equal.unwrap_or(false)))
         });
+    }
+}
+
+impl SourceMut for ResourceRef {
+    fn with_mut<R>(&self, f: impl FnOnce(&mut dyn PartialReflect) -> R) -> Result<R, Error> {
+        self.world
+            .with(|world| {
+                let resource = world
+                    .get_resource_mut_by_id(self.ty.id)
+                    .ok_or(Error::TypeError(Cow::Borrowed(
+                        "the resource isn't in the world",
+                    )))?;
+                let ptr = resource.into_inner();
+                // SAFETY: `cast` is for the resource's type ([`Classes::resource`]).
+                let value = unsafe { &mut *(self.ty.cast)(ptr.as_ptr().cast()) };
+                Ok(f(value.as_partial_reflect_mut()))
+            })
+            .map_err(Error::from)?
     }
 }
 
@@ -180,6 +304,24 @@ impl Classes {
         Ok(class)
     }
 
+    /// A resource's handle, a [`ResourceRef`] of a class of its type, which
+    /// reads it from `world` each time.
+    ///
+    /// # Safety
+    ///
+    /// `ty.cast` must be for the type of the resource `ty.id` identifies, in
+    /// any world `world` holds.
+    pub(crate) unsafe fn resource<'s>(
+        self: &Rc<Self>,
+        cx: &mut Scope<'s, '_>,
+        world: Rc<Scoped<World>>,
+        ty: ResourceType,
+    ) -> Result<Value<'s>, Exception<'s>> {
+        let info = ty.info;
+        let class = self.get::<ResourceRef>(cx, info.type_id(), || Some(info))?;
+        Ok(cx.instance(&class, ResourceRef { world, ty }))
+    }
+
     /// A new class of the type `info` describes, of host objects that hold
     /// `S`, with its members.
     fn declare<S: Source>(self: &Rc<Self>, cx: &mut Scope, info: &'static TypeInfo) -> Class {
@@ -197,6 +339,7 @@ impl Classes {
                 for (index, field) in info.iter().enumerate() {
                     self.field(members, field.name(), field.type_id(), index);
                 }
+                S::setters(members, info);
             }
         })
     }
@@ -272,22 +415,49 @@ fn struct_field(value: &dyn PartialReflect, index: usize) -> Option<&dyn Partial
     }
 }
 
-/// A resource's handle, a [`ResourceRef`] of a class of its type, which reads
-/// it from `world` each time.
-///
-/// # Safety
-///
-/// `ty.cast` must be for the type of the resource `ty.id` identifies, in any
-/// world `world` holds.
-pub(crate) unsafe fn resource<'s>(
+/// Runs `f` with the field `index` of the struct `this` holds, to change it.
+fn with_field_mut<S: SourceMut, R>(
+    this: &S,
+    index: usize,
+    f: impl FnOnce(&mut dyn PartialReflect) -> R,
+) -> Result<R, Error> {
+    this.with_mut(|value| match value.reflect_mut() {
+        ReflectMut::Struct(value) => value.field_at_mut(index).map(f),
+        _ => None,
+    })?
+    .ok_or(MISSING_FIELD)
+}
+
+/// `value`, a number assigned to an integer of the type `T`, as a `T`, or a
+/// `RangeError` if it isn't a safe integer that a `T` holds.
+fn number_to_integer<T: TryFrom<i64>>(value: f64) -> Result<T, Error> {
+    if value.fract() == 0.0
+        && value.abs() <= MAX_SAFE_INTEGER as f64
+        && let Ok(value) = T::try_from(value as i64)
+    {
+        return Ok(value);
+    }
+    Err(range_error(format!(
+        "{value} isn't a safe integer that {} holds",
+        std::any::type_name::<T>()
+    )))
+}
+
+/// `value` if it's a string, or else a `TypeError`.
+fn string<'s>(cx: &mut Scope<'s, '_>, value: Value<'s>) -> Result<String, Exception<'s>> {
+    value
+        .as_string(cx)
+        .ok_or_else(|| cx.type_error("not a string"))
+}
+
+/// `value` if it's a BigInt, or else a `TypeError`.
+fn bigint<'s>(
     cx: &mut Scope<'s, '_>,
-    classes: &Rc<Classes>,
-    world: Rc<Scoped<World>>,
-    ty: ResourceType,
-) -> Result<Value<'s>, Exception<'s>> {
-    let info = ty.info;
-    let class = classes.get::<ResourceRef>(cx, info.type_id(), || Some(info))?;
-    Ok(cx.instance(&class, ResourceRef { world, ty }))
+    value: Value<'s>,
+) -> Result<dust_v8::BigInt<'s>, Exception<'s>> {
+    value
+        .as_bigint()
+        .ok_or_else(|| cx.type_error("not a BigInt"))
 }
 
 /// A copy of `value`, or what copying it throws.
@@ -316,8 +486,42 @@ pub(crate) fn to_js<'s>(
         Some(value) => {
             let value: &dyn Any = value;
             let ty = value.type_id();
-            if let Some(primitive) = primitive(cx, ty, value) {
-                return primitive;
+            // A primitive becomes JavaScript's own. Comparing `ty` with each
+            // primitive's, rather than downcasting `value` to each, calls
+            // through the value's vtable once.
+            /// Converts `$value`, a `&$type`, with `$convert`, if `ty` is `$type`.
+            macro_rules! convert {
+                ($($type:ty => |$value:ident| $convert:expr),* $(,)?) => {$(
+                    if ty == TypeId::of::<$type>() {
+                        let $value = value.downcast_ref::<$type>().expect("`ty` is its type");
+                        return $convert;
+                    }
+                )*};
+            }
+            convert! {
+                bool => |value| Ok(cx.boolean(*value)),
+                f32 => |value| Ok(cx.number(f64::from(*value))),
+                f64 => |value| Ok(cx.number(*value)),
+                i8 => |value| Ok(cx.number(f64::from(*value))),
+                i16 => |value| Ok(cx.number(f64::from(*value))),
+                i32 => |value| Ok(cx.number(f64::from(*value))),
+                u8 => |value| Ok(cx.number(f64::from(*value))),
+                u16 => |value| Ok(cx.number(f64::from(*value))),
+                u32 => |value| Ok(cx.number(f64::from(*value))),
+                i64 => |value| Ok(cx.bigint_i64(*value)),
+                u64 => |value| Ok(cx.bigint_u64(*value)),
+                isize => |value| match isize_to_number(*value) {
+                    Ok(value) => Ok(cx.number(value)),
+                    Err(error) => Err(cx.range_error(&error)),
+                },
+                usize => |value| match usize_to_number(*value) {
+                    Ok(value) => Ok(cx.number(value)),
+                    Err(error) => Err(cx.range_error(&error)),
+                },
+                String => |value| cx.string(value),
+                &'static str => |value| cx.string(value),
+                Cow<'static, str> => |value| cx.string(value),
+                char => |value| cx.string(value.encode_utf8(&mut [0; 4])),
             }
             ty
         }
@@ -336,59 +540,15 @@ pub(crate) fn to_js<'s>(
 /// it and its negation: the safe integers.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-/// `value`, whose type is `ty`, as a JavaScript boolean, number, BigInt or
-/// string, if it's one, such as an `f32` or a `String`. It compares `ty` with
-/// each of theirs, rather than downcasting `value` to each, as each downcast
-/// calls through the vtable for the value's type.
-fn primitive<'s>(
-    cx: &mut Scope<'s, '_>,
-    ty: TypeId,
-    value: &dyn Any,
-) -> Option<Result<Value<'s>, Exception<'s>>> {
-    /// Converts `$value`, a `&$type`, with `$convert`, if `ty` is `$type`.
-    macro_rules! convert {
-        ($($type:ty => |$value:ident| $convert:expr),* $(,)?) => {$(
-            if ty == TypeId::of::<$type>() {
-                let $value = value.downcast_ref::<$type>().expect("`ty` is its type");
-                return Some($convert);
-            }
-        )*};
-    }
-    convert! {
-        bool => |value| Ok(cx.boolean(*value)),
-        f32 => |value| Ok(cx.number(f64::from(*value))),
-        f64 => |value| Ok(cx.number(*value)),
-        i8 => |value| Ok(cx.number(f64::from(*value))),
-        i16 => |value| Ok(cx.number(f64::from(*value))),
-        i32 => |value| Ok(cx.number(f64::from(*value))),
-        u8 => |value| Ok(cx.number(f64::from(*value))),
-        u16 => |value| Ok(cx.number(f64::from(*value))),
-        u32 => |value| Ok(cx.number(f64::from(*value))),
-        i64 => |value| Ok(cx.bigint_i64(*value)),
-        u64 => |value| Ok(cx.bigint_u64(*value)),
-        isize => |value| match isize_to_number(*value) {
-            Ok(value) => Ok(cx.number(value)),
-            Err(error) => Err(cx.range_error(&error)),
-        },
-        usize => |value| match usize_to_number(*value) {
-            Ok(value) => Ok(cx.number(value)),
-            Err(error) => Err(cx.range_error(&error)),
-        },
-        String => |value| cx.string(value),
-        &'static str => |value| cx.string(value),
-        Cow<'static, str> => |value| cx.string(value),
-        char => |value| cx.string(value.encode_utf8(&mut [0; 4])),
-    }
-    None
-}
-
 /// `value` as a number, or what converting it throws if it isn't a safe
 /// integer, which a number holds exactly.
 fn isize_to_number(value: isize) -> Result<f64, String> {
     if value.unsigned_abs() as u64 <= MAX_SAFE_INTEGER {
         Ok(value as f64)
     } else {
-        Err(unsafe_integer(value))
+        Err(format!(
+            "{value} isn't a safe integer, which a number holds exactly"
+        ))
     }
 }
 
@@ -398,19 +558,15 @@ fn usize_to_number(value: usize) -> Result<f64, String> {
     if value as u64 <= MAX_SAFE_INTEGER {
         Ok(value as f64)
     } else {
-        Err(unsafe_integer(value))
+        Err(format!(
+            "{value} isn't a safe integer, which a number holds exactly"
+        ))
     }
 }
 
 /// A `RangeError` with `message`, for a typed getter to throw.
 fn range_error(message: String) -> Error {
     Error::RangeError(message.into())
-}
-
-/// What converting `value`, an integer a number can't hold exactly, throws.
-#[cold]
-fn unsafe_integer(value: impl std::fmt::Display) -> String {
-    format!("{value} isn't a safe integer, which a number holds exactly")
 }
 
 #[cfg(test)]
