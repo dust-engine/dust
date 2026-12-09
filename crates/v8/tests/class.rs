@@ -60,6 +60,14 @@ impl Point {
         members.method("uint", |_: &Point, value: u32| value);
         members.method("float", |_: &Point, value: f32| value);
         members.method("bool", |_: &Point, value: bool| value);
+        members.method("bits", |point: &Point| point.x.get().to_bits());
+        members.method("shifted", |_: &Point, value: i32| i64::from(value) << 40);
+        members.method("distanceTo", |point: &Point, other: &Point| {
+            (point.x.get() - other.x.get()).hypot(point.y.get() - other.y.get())
+        });
+        members.method("scaledDot", |point: &Point, other: &Point, factor: f64| {
+            (point.x.get() * other.x.get() + point.y.get() * other.y.get()) * factor
+        });
         members.js_method("plus", |point, cx, mut args| {
             let Some(other) = args.next().and_then(|other| other.as_host::<Point>(cx)) else {
                 return Err(cx.type_error("not a point"));
@@ -133,6 +141,27 @@ fn calls_members_with_primitives() {
     );
 }
 
+/// Members with fast callbacks return 64-bit integers as BigInts, whatever
+/// their value.
+#[test]
+fn returns_64_bit_integers_as_bigints() {
+    let (mut runtime, context) = runtime();
+    let rt = &mut runtime;
+    let bits = 3f64.to_bits().to_string();
+    assert_eq!(cold_and_hot(rt, &context, "p.bits()"), [bits.clone(), bits]);
+    assert_eq!(
+        cold_and_hot(rt, &context, "p.shifted(-3)"),
+        ["-3298534883328", "-3298534883328"]
+    );
+    for expression in ["typeof p.bits()", "typeof p.shifted(0)"] {
+        assert_eq!(
+            cold_and_hot(rt, &context, expression),
+            ["bigint", "bigint"],
+            "{expression}"
+        );
+    }
+}
+
 /// The arguments of a member with a fast callback are converted as JavaScript converts values to
 /// booleans and numbers, which can throw, and a missing one as `undefined`.
 #[test]
@@ -200,6 +229,54 @@ fn throws_from_members_with_primitives() {
         )
         .unwrap_err(),
         "Error: panicked: asked to"
+    );
+}
+
+/// Methods with fast callbacks take other host objects' values, among
+/// primitives, and throw a `TypeError` for any other value, the same whether
+/// V8 has optimized the code that calls them.
+#[test]
+fn calls_methods_with_host_objects() {
+    let (mut runtime, context) = runtime();
+    runtime
+        .enter(&context, |cx| {
+            let class = cx.class_with_interceptors::<Mixed>("Mixed", |_| {});
+            let mixed = cx.instance(&class, Mixed);
+            cx.set_global("m", mixed, Access::Writable)?;
+            cx.eval("var q = p.plus(p)").map(drop)
+        })
+        .unwrap();
+    let rt = &mut runtime;
+    assert_eq!(cold_and_hot(rt, &context, "p.distanceTo(p)"), ["0", "0"]);
+    assert_eq!(cold_and_hot(rt, &context, "p.distanceTo(q)"), ["5", "5"]);
+    assert_eq!(
+        cold_and_hot(rt, &context, "p.scaledDot(q, 0.5)"),
+        ["25", "25"]
+    );
+    let wrong = "TypeError: argument 1 isn't an object of the type the method takes";
+    for expression in [
+        "p.distanceTo({})",
+        "p.distanceTo(1)",
+        "p.distanceTo()",
+        "p.distanceTo(m)",
+        "p.scaledDot(m, 1)",
+    ] {
+        assert_eq!(
+            cold_and_hot(rt, &context, expression),
+            [wrong, wrong],
+            "{expression}"
+        );
+    }
+    // From optimized code, which has called it with points until then.
+    assert_eq!(
+        eval(
+            rt,
+            &context,
+            "(function () { let sum = 0; for (let i = 0; i < 100000; i++) \
+             sum += p.distanceTo(i == 99999 ? m : q); return sum; })()"
+        )
+        .unwrap_err(),
+        wrong
     );
 }
 

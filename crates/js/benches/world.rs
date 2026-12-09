@@ -75,3 +75,19 @@ fn equals(b: &mut Bencher) {
 fn to_string(b: &mut Bencher) {
     bench(b, ENTITY, "e.toString().length");
 }
+
+/// Despawning an entity that isn't there: the call, and Bevy's lookup.
+#[bench]
+fn despawn_missing(b: &mut Bencher) {
+    bench(
+        b,
+        "var e = world.spawn(); world.despawn(e)",
+        "world.despawn(e)",
+    );
+}
+
+/// Spawning an entity, which makes its object, and despawning it.
+#[bench]
+fn spawn_despawn(b: &mut Bencher) {
+    bench(b, "", "world.despawn(world.spawn())");
+}

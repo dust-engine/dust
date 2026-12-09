@@ -17,6 +17,12 @@
 //! Scripts see Rust's values through reflection: any value Bevy reflects,
 //! such as an entity, has a class of its type, made at runtime (`reflect`).
 
+// libtest's benchmarks, among the tests: `reflect`'s.
+#![cfg_attr(test, feature(test))]
+
+#[cfg(test)]
+extern crate test;
+
 mod reflect;
 mod world;
 
@@ -288,17 +294,65 @@ mod tests {
                 .iter(world)
                 .any(|entity| entity.to_string() == spawned)
         );
+        // Fast methods, which take only reflected values.
         for source in [
+            "world.despawn()",
             "world.despawn({})",
-            "world.contains()",
             "world.despawn(world)",
+            "world.contains()",
+            "world.contains(world)",
         ] {
             assert_eq!(
                 eval_console_command(world, source).unwrap_err(),
-                "TypeError: not an Entity",
+                "TypeError: argument 1 isn't an object of the type the method takes",
                 "{source}"
             );
         }
+    }
+
+    /// Despawning runs Bevy's observers and the commands they queue, from
+    /// optimized code too, whose calls are fast calls.
+    #[test]
+    fn despawns_from_optimized_code() {
+        use std::collections::HashSet;
+
+        use bevy::ecs::lifecycle::Despawn;
+
+        #[derive(Component)]
+        struct Marked;
+        #[derive(Resource, Default)]
+        struct Despawned(u32);
+
+        const ENTITIES: u32 = 100_000;
+        let mut app = App::new();
+        app.add_plugins(JsPlugin).init_resource::<Despawned>();
+        let world = app.world_mut();
+        world.add_observer(|_: On<Despawn<Marked>>, mut commands: Commands| {
+            commands.queue(|world: &mut World| world.resource_mut::<Despawned>().0 += 1);
+        });
+        let before: HashSet<Entity> = world.query::<Entity>().iter(world).collect();
+        let spawn = format!(
+            "var spawned = []; for (let i = 0; i < {ENTITIES}; i++) spawned.push(world.spawn())"
+        );
+        eval_console_command(world, &spawn).unwrap();
+        let spawned: Vec<Entity> = world
+            .query::<Entity>()
+            .iter(world)
+            .filter(|entity| !before.contains(entity))
+            .collect();
+        assert_eq!(spawned.len(), ENTITIES as usize);
+        for entity in spawned {
+            world.entity_mut(entity).insert(Marked);
+        }
+        let hot = "(function () { let despawned = 0; \
+                   for (const e of spawned) despawned += world.despawn(e); \
+                   return despawned; })()";
+        assert_eq!(
+            eval_console_command(world, hot).unwrap(),
+            ENTITIES.to_string()
+        );
+        assert_eq!(world.resource::<Despawned>().0, ENTITIES);
+        assert_eq!(world.query::<&Marked>().iter(world).count(), 0);
     }
 
     /// The runtime keeps the classes of reflected values: the entities of

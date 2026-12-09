@@ -143,9 +143,9 @@ pub enum Key<'a> {
 ///
 /// A member declared with [`getter`](Self::getter),
 /// [`setter`](Self::setter) or [`method`](Self::method) may take
-/// [`Primitive`] arguments, and returns an instance of [`Returns`].
-/// This allows V8 to call it directly from optimized code as a fast API
-/// call, which is many times faster than
+/// [`Primitive`] arguments, and a method other host objects' values too, and
+/// returns an instance of [`Returns`]. This allows V8 to call it directly
+/// from optimized code as a fast API call, which is many times faster than
 /// a call through its slow callback.
 ///
 /// A member declared with [`js_getter`](Self::js_getter),
@@ -193,8 +193,11 @@ impl<T: 'static> Members<T> {
     }
 
     /// A method named `name`: a closure that takes the object and up to six
-    /// [`Primitive`]s, with its parameter types annotated, such as
-    /// `|point: &Point, factor: f64| point.scale(factor)`.
+    /// arguments, with their types annotated, each a [`Primitive`] or the
+    /// value of another host object, as a `&U`, such as `|point: &Point,
+    /// factor: f64| point.scale(factor)` or `|point: &Point, other: &Point|
+    /// point.distance(other)`. A host object argument is a host object whose
+    /// Rust value is a `U`; the method throws a `TypeError` for any other.
     pub fn method<A>(&mut self, name: &str, method: impl Method<T, A>) {
         let member = method.member(name, MemberKind::Method);
         self.list.members.push(member);
@@ -290,10 +293,10 @@ impl<T: 'static> Members<T> {
     }
 }
 
-/// A method of `T`'s objects whose arguments and result are primitives
-/// ([`Members::method`]): a closure that takes a `&T` and up to six
-/// [`Primitive`]s, and returns what [`Returns`] allows. `A` distinguishes the
-/// implementations for each signature.
+/// A method of `T`'s objects with a fast callback ([`Members::method`]): a
+/// closure that takes a `&T` and up to six arguments, each a [`Primitive`] or
+/// a reference to a host object's value, and returns what [`Returns`] allows.
+/// `A` distinguishes the implementations for each signature.
 pub trait Method<T, A>: sealed::Method<T, A> {}
 
 impl<T, A, F: sealed::Method<T, A>> Method<T, A> for F {}
@@ -304,8 +307,9 @@ impl<T, A, F: sealed::Method<T, A>> Method<T, A> for F {}
 /// or `ToNumber`, which can run the script's code, such as its `valueOf`.
 pub trait Primitive: sealed::Primitive {}
 
-/// The result type of a member with a fast callback: a [`Primitive`], or
-/// `()`, or either in a `Result` with an [`Error`] to throw.
+/// The result type of a member with a fast callback: a [`Primitive`]; `i64`
+/// or `u64`, which it returns as a BigInt, whatever its value; or `()`; or
+/// any of them in a `Result` with an [`Error`] to throw.
 pub trait Returns: sealed::Returns {}
 
 impl<R: sealed::Returns> Returns for R {}
@@ -332,6 +336,16 @@ impl Error {
             "panicked".to_owned()
         };
         Error::Error(message.into())
+    }
+
+    /// What a method throws for its argument `index` (from 0) that isn't a
+    /// host object of the type it takes.
+    fn wrong_argument(index: usize) -> Error {
+        let message = format!(
+            "argument {} isn't an object of the type the method takes",
+            index + 1
+        );
+        Error::TypeError(message.into())
     }
 
     /// The JavaScript error object to throw.
@@ -374,13 +388,46 @@ mod sealed {
         const TYPE: CTypeInfo;
 
         /// Sets it as a slow callback's return value.
-        fn set(self, rv: &mut v8::ReturnValue<v8::Value>);
+        fn set(self, cx: &mut Scope, rv: &mut v8::ReturnValue<v8::Value>);
     }
 
-    pub trait Primitive: Output {
-        /// `value`, converted as V8 converts a fast call's argument, or
-        /// `None` if converting it threw.
-        fn convert(cx: &mut Scope, value: v8::Local<v8::Value>) -> Option<Self>;
+    /// An [`Argument`] that is its own parameter type.
+    pub trait Primitive: Output + for<'a> Argument<Param<'a> = Self> {}
+
+    /// An argument type of a method with a fast callback: a [`Primitive`],
+    /// or a host object's value, a `&U`.
+    pub trait Argument {
+        /// The closure's parameter, for a call whose arguments live for `'a`.
+        type Param<'a>;
+
+        /// The fast callback's parameter.
+        type Fast<'a>;
+
+        /// The fast callback parameter's type, as V8 describes a fast
+        /// callback's types.
+        const TYPE: CTypeInfo;
+
+        /// A slow call's argument `value`, the `index`th (from 0), or `None`
+        /// after throwing: converted as V8 converts a fast call's argument,
+        /// or, for a `&U`, a `TypeError` if it isn't a host object whose Rust
+        /// value is a `U`.
+        fn from_slow<'s>(
+            cx: &mut Scope<'s, '_>,
+            value: v8::Local<'s, v8::Value>,
+            index: usize,
+        ) -> Option<Self::Param<'s>>;
+
+        /// A fast call's argument, or `None` if it isn't a host object of the
+        /// type, which the fast callback throws for.
+        ///
+        /// # Safety
+        ///
+        /// `options` must be what V8 passed the fast call that's running, and
+        /// `value` its argument, which it keeps alive for `'a`.
+        unsafe fn from_fast<'a>(
+            options: &mut FastApiCallbackOptions<'a>,
+            value: Self::Fast<'a>,
+        ) -> Option<Self::Param<'a>>;
     }
 
     pub trait Returns: 'static {
@@ -416,13 +463,34 @@ mod sealed {
     }
 }
 
-use sealed::{Member, MemberKind};
+use sealed::{Argument, Member, MemberKind};
 
 impl sealed::Output for () {
     const TYPE: CTypeInfo = Type::Void.as_info();
 
     #[inline]
-    fn set(self, _: &mut v8::ReturnValue<v8::Value>) {}
+    fn set(self, _: &mut Scope, _: &mut v8::ReturnValue<v8::Value>) {}
+}
+
+/// Implements [`Output`](sealed::Output) for 64-bit integers, which a member
+/// returns as a BigInt, whatever their value, as a number can't hold them
+/// all exactly.
+macro_rules! bigint {
+    ($($type:ty: $kind:ident, $bigint:ident;)*) => {$(
+        impl sealed::Output for $type {
+            const TYPE: CTypeInfo = Type::$kind.as_info();
+
+            #[inline]
+            fn set(self, cx: &mut Scope, rv: &mut v8::ReturnValue<v8::Value>) {
+                rv.set(cx.$bigint(self).0);
+            }
+        }
+    )*};
+}
+
+bigint! {
+    i64: Int64, bigint_i64;
+    u64: Uint64, bigint_u64;
 }
 
 /// Implements [`Primitive`] for each type, given its name in V8's fast call
@@ -436,18 +504,61 @@ macro_rules! primitive {
             const TYPE: CTypeInfo = Type::$kind.as_info();
 
             #[inline]
-            fn set(self, rv: &mut v8::ReturnValue<v8::Value>) {
+            fn set(self, _: &mut Scope, rv: &mut v8::ReturnValue<v8::Value>) {
                 rv.$set(self.into());
             }
         }
 
-        impl sealed::Primitive for $type {
+        impl sealed::Primitive for $type {}
+
+        impl Argument for $type {
+            type Param<'a> = $type;
+            type Fast<'a> = $type;
+            const TYPE: CTypeInfo = <$type as sealed::Output>::TYPE;
+
             #[inline]
-            fn convert($cx: &mut Scope, $value: v8::Local<v8::Value>) -> Option<Self> {
+            fn from_slow<'s>(
+                $cx: &mut Scope<'s, '_>,
+                $value: v8::Local<'s, v8::Value>,
+                _: usize,
+            ) -> Option<$type> {
                 $convert
+            }
+
+            #[inline]
+            unsafe fn from_fast(_: &mut FastApiCallbackOptions, value: $type) -> Option<$type> {
+                Some(value)
             }
         }
     )*};
+}
+
+impl<U: 'static> Argument for &U {
+    type Param<'a> = &'a U;
+    type Fast<'a> = v8::Local<'a, v8::Value>;
+    const TYPE: CTypeInfo = Type::V8Value.as_info();
+
+    fn from_slow<'s>(
+        cx: &mut Scope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
+        index: usize,
+    ) -> Option<&'s U> {
+        // SAFETY: the scope keeps the call's arguments alive.
+        let host = unsafe { host_ref(&mut cx.0, value) };
+        if host.is_none() {
+            Error::wrong_argument(index).throw(cx);
+        }
+        host
+    }
+
+    #[inline]
+    unsafe fn from_fast<'a>(
+        options: &mut FastApiCallbackOptions<'a>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Option<&'a U> {
+        // SAFETY: the caller's.
+        unsafe { host_ref(options.isolate_unchecked_mut(), value) }
+    }
 }
 
 primitive! {
@@ -475,15 +586,23 @@ impl<R: sealed::Output> sealed::Returns for Result<R, Error> {
 }
 
 /// Implements [`Method`] for the closures that take a `&T` and these
-/// arguments: their fast and slow callbacks, and the fast callback's type
-/// information.
+/// arguments, each an [`Argument`]: with a fast and a slow callback, and the
+/// fast callback's type information.
+///
+/// The callbacks call the closure with arguments that live only for the call,
+/// so it has to take them for any lifetime: `for<'a> Fn(&T, A::Param<'a>)`.
+/// That bound can't tell the compiler what `A` is, as it doesn't infer a type
+/// from an associated type of it; `Fn(&T, A)` does, from the closure's
+/// parameters, with some lifetime for a `&U`, which no callback calls it with.
 macro_rules! method {
     ($($arg:ident: $type:ident),*) => {
         impl<T: 'static, F, R, $($type),*> sealed::Method<T, (R, ($($type,)*))> for F
         where
-            F: Fn(&T, $($type),*) -> R + 'static,
+            F: Fn(&T, $($type),*) -> R
+                + for<'a> Fn(&T, $(<$type as Argument>::Param<'a>),*) -> R
+                + 'static,
             R: Returns,
-            $($type: Primitive,)*
+            $($type: Argument,)*
         {
             fn member(self, name: &str, kind: MemberKind) -> Member {
                 #[allow(unused_mut, unused_variables, unused_assignments)]
@@ -492,9 +611,9 @@ macro_rules! method {
                     args: v8::FunctionCallbackArguments<'s>,
                     mut rv: v8::ReturnValue<'s, v8::Value>,
                 ) where
-                    F: Fn(&T, $($type),*) -> R + 'static,
+                    F: for<'a> Fn(&T, $(<$type as Argument>::Param<'a>),*) -> R + 'static,
                     R: Returns,
-                    $($type: Primitive,)*
+                    $($type: Argument,)*
                 {
                     let cx = Scope::wrap(scope);
                     // SAFETY: V8 calls it only as a member of `T`'s class,
@@ -502,16 +621,15 @@ macro_rules! method {
                     let (this, f) = unsafe { member::<T, F>(&mut cx.0, args.this(), args.data()) };
                     let mut index = 0;
                     $(
-                        // V8 has thrown if converting the argument threw.
-                        let Some($arg) = <$type as sealed::Primitive>::convert(cx, args.get(index))
-                        else {
+                        // `from_slow` has thrown if it's `None`.
+                        let Some($arg) = $type::from_slow(cx, args.get(index as i32), index) else {
                             return;
                         };
                         index += 1;
                     )*
                     cx.callback(|cx| match sealed::Returns::into_result(f(this, $($arg),*)) {
                         Ok(value) => {
-                            sealed::Output::set(value, &mut rv);
+                            sealed::Output::set(value, cx, &mut rv);
                             Ok(())
                         }
                         Err(error) => Err(error.to_exception(cx)),
@@ -522,15 +640,16 @@ macro_rules! method {
                 ///
                 /// V8 calls it only as a member of `T`'s class, whose data
                 /// wraps `F` if it needs storage, with these arguments.
-                unsafe extern "C" fn fast<T: 'static, F, R, $($type),*>(
-                    receiver: v8::Local<v8::Object>,
-                    $($arg: $type,)*
-                    options: *mut FastApiCallbackOptions,
+                #[allow(unused_mut, unused_variables, unused_assignments)]
+                unsafe extern "C" fn fast<'a, T: 'static, F, R, $($type),*>(
+                    receiver: v8::Local<'a, v8::Object>,
+                    $($arg: <$type as Argument>::Fast<'a>,)*
+                    options: *mut FastApiCallbackOptions<'a>,
                 ) -> <R as sealed::Returns>::Ok
                 where
-                    F: Fn(&T, $($type),*) -> R + 'static,
+                    F: for<'b> Fn(&T, $(<$type as Argument>::Param<'b>),*) -> R + 'static,
                     R: Returns,
-                    $($type: Primitive,)*
+                    $($type: Argument,)*
                 {
                     // SAFETY: the caller's.
                     let (this, f) = unsafe {
@@ -538,6 +657,16 @@ macro_rules! method {
                         let data = options.data;
                         member::<T, F>(options.isolate_unchecked_mut(), receiver, data)
                     };
+                    let mut index = 0;
+                    $(
+                        // SAFETY: the caller's.
+                        let Some($arg) = (unsafe { $type::from_fast(&mut *options, $arg) }) else {
+                            // SAFETY: the caller's.
+                            unsafe { Error::wrong_argument(index).throw_fast(options) };
+                            return Default::default();
+                        };
+                        index += 1;
+                    )*
                     // SAFETY: the caller's.
                     unsafe { return_fast(options, || f(this, $($arg),*)) }
                 }
@@ -549,18 +678,18 @@ macro_rules! method {
 
                 impl<T: 'static, F, R, $($type),*> Callbacks<T, F, R, $($type),*>
                 where
-                    F: Fn(&T, $($type),*) -> R + 'static,
+                    F: for<'a> Fn(&T, $(<$type as Argument>::Param<'a>),*) -> R + 'static,
                     R: Returns,
-                    $($type: Primitive,)*
+                    $($type: Argument,)*
                 {
                     const INFO: CFunctionInfo = CFunctionInfo::new(
                         <<R as sealed::Returns>::Ok as sealed::Output>::TYPE,
                         &[
                             Type::V8Value.as_info(),
-                            $(<$type as sealed::Output>::TYPE,)*
+                            $(<$type as Argument>::TYPE,)*
                             Type::CallbackOptions.as_info(),
                         ],
-                        Int64Representation::Number,
+                        Int64Representation::BigInt,
                     );
                     const FUNCTIONS: &'static [CFunction] = &[CFunction::new(
                         fast::<T, F, R, $($type),*> as *const c_void,
@@ -1150,17 +1279,27 @@ impl<'s> Value<'s> {
     /// The value if it's a host object of the type `T`, which stays alive
     /// for as long as the scope.
     pub fn as_host<T: 'static>(self, cx: &mut Scope<'s, '_>) -> Option<&'s T> {
-        let object = v8::Local::<v8::Object>::try_from(self.0).ok()?;
-        if !object.is_api_wrapper() {
-            return None;
-        }
-        // SAFETY: `object` is an API wrapper, which the scope keeps alive.
-        let type_id = unsafe { JSWrappedObject::type_of(&mut cx.0, object) }?;
-        // SAFETY: `object` wraps a `T`, which it keeps alive as long as the
-        // scope keeps it alive.
-        (type_id == TypeId::of::<T>())
-            .then(|| unsafe { JSWrappedObject::unwrap(&mut cx.0, object) })
+        // SAFETY: the scope keeps the value alive.
+        unsafe { host_ref(&mut cx.0, self.0) }
     }
+}
+
+/// `value`'s Rust value, if it's a host object whose Rust value is a `T`.
+///
+/// # Safety
+///
+/// `value` must stay alive for `'a`, as a scope keeps its values alive.
+unsafe fn host_ref<'a, T: 'static>(
+    isolate: &mut v8::Isolate,
+    value: v8::Local<v8::Value>,
+) -> Option<&'a T> {
+    let object = v8::Local::<v8::Object>::try_from(value).ok()?;
+    if !object.is_api_wrapper() {
+        return None;
+    }
+    // SAFETY: `object` is an API wrapper, which keeps what it wraps alive
+    // while it's alive, for `'a`.
+    unsafe { JSWrappedObject::try_unwrap(isolate, object) }
 }
 
 /// The C++ object a host object or a function's data wraps, as V8 calls it: a
@@ -1182,7 +1321,7 @@ impl<'s> Value<'s> {
 /// first field, its value's type, is at the same place in its allocation
 /// whatever the value's type: rusty_v8 puts it after a header of its own, at
 /// the offset its alignment gives. That lets
-/// [`type_of`](JSWrappedObject::type_of) read it from any wrappable.
+/// [`try_unwrap`](JSWrappedObject::try_unwrap) read it from any wrappable.
 #[repr(C, align(16))]
 struct JSWrappedObject<T> {
     /// The value's type.
@@ -1230,6 +1369,32 @@ impl<T: 'static> JSWrappedObject<T> {
         let wrappable = wrappable.expect("a host object or a data object wraps a wrappable");
         // SAFETY: the caller's.
         unsafe { &(*(wrappable.as_ref() as *const Self)).value }
+    }
+
+    /// The value `object` wraps, if it wraps a `T`.
+    ///
+    /// # Safety
+    ///
+    /// `object` must be an API wrapper (`v8::Object::is_api_wrapper`), as V8
+    /// reads the wrappable's slot of any object as if it were one, and keep
+    /// what it wraps alive for `'a`.
+    unsafe fn try_unwrap<'a>(
+        isolate: &mut v8::Isolate,
+        object: v8::Local<v8::Object>,
+    ) -> Option<&'a T> {
+        // SAFETY: the caller's; and any wrappable can be read as a
+        // `JSWrappedObject<()>` for its type, which it begins with, at the
+        // same offset whatever the value's type.
+        let wrappable =
+            unsafe { v8::Object::unwrap::<WRAPPABLE_TAG, JSWrappedObject<()>>(isolate, object)? };
+        // SAFETY: as above.
+        let wrappable = unsafe { wrappable.as_ref() } as *const JSWrappedObject<()>;
+        // SAFETY: as above.
+        if unsafe { (*wrappable).type_id } != TypeId::of::<T>() {
+            return None;
+        }
+        // SAFETY: it's a `JSWrappedObject<T>`, which the caller keeps alive.
+        Some(unsafe { &(*(wrappable as *const Self)).value })
     }
 
     /// Whether a function's or a member's closure of the type `T` needs no
@@ -1284,25 +1449,6 @@ impl<T: 'static> JSWrappedObject<T> {
         let data = v8::Local::<v8::Object>::try_from(data).expect("the data is an object");
         // SAFETY: the caller's.
         unsafe { Self::unwrap(isolate, data) }
-    }
-}
-
-impl JSWrappedObject<()> {
-    /// The type of the value `object` wraps, if it wraps one.
-    ///
-    /// # Safety
-    ///
-    /// `object` must be an API wrapper (`v8::Object::is_api_wrapper`), as V8
-    /// reads the wrappable's slot of any object as if it were one, and keep
-    /// what it wraps alive while this runs.
-    unsafe fn type_of(isolate: &mut v8::Isolate, object: v8::Local<v8::Object>) -> Option<TypeId> {
-        // SAFETY: the caller's; and any wrappable can be read as a
-        // `JSWrappedObject<()>` for its type, which it begins with, at the
-        // same offset whatever the value's type.
-        unsafe {
-            let wrappable = v8::Object::unwrap::<WRAPPABLE_TAG, Self>(isolate, object)?;
-            Some(wrappable.as_ref().type_id)
-        }
     }
 }
 

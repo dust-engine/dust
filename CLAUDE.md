@@ -68,7 +68,7 @@ The console can't take screenshots for now: a `screenshot()` waits for the next 
 
 - **`crates/v8/`** (`dust_v8`) — The game's JavaScript: V8 (rusty_v8, pinned exactly) behind a game-level API that takes and returns Rust types; JavaScriptCore is to implement the same API on macOS. Host objects, their classes' members (typed ones are V8 fast API calls), and how their Rust values live in V8's C++ heap are documented in `src/lib.rs` and `src/host.rs`. V8 runs its queued tasks, garbage collection's among them, only in `Runtime::run_tasks`, which the game calls every frame. Every binary that uses it links rusty_v8's prebuilt V8 statically, downloaded by `third_party/v8/extensions.bzl`. To move to another `v8` version, change the pin in `crates/v8/Cargo.toml` and the version and `sha256`s in `third_party/v8/extensions.bzl` (the release's assets list their digests: `gh api repos/denoland/rusty_v8/releases/tags/v<version> --jq '.assets[] | "\(.name) \(.digest)"'`).
 
-- **`crates/js/`** (`dust_js`) — The game's JavaScript in Bevy, on top of `dust_v8`, which doesn't know Bevy. `JsPlugin` puts its `Runtime`, a `dust_v8::Runtime` with the classes dust_js makes in it, in the world as a NonSend resource (V8 runs a runtime only on the thread that made it), and runs its tasks every frame. `eval_console_command` runs a console line with access to the world, for that call only, through `globalThis.world`, a read-only global that scripts can't replace or hide (`world.rs`). Scripts see Rust's values through bevy_reflect (`reflect.rs`): booleans, numbers and strings as JavaScript's own, any other value, such as an `Entity`, as a copy in a host object of a class made at runtime for its type, whose struct fields are accessors (typed ones fast API calls). `cargo bench -p dust_v8` and `cargo bench -p dust_js` (or `bazel run -c opt //crates/v8:members_bench -- --bench` and `//crates/js:world_bench -- --bench`) time scripts' reads with libtest's `#[bench]`, 100,000 reads an iteration; run them before and after a change to either crate, as reads aren't to get slower.
+- **`crates/js/`** (`dust_js`) — The game's JavaScript in Bevy, on top of `dust_v8`, which doesn't know Bevy. `JsPlugin` puts its `Runtime`, a `dust_v8::Runtime` with the classes dust_js makes in it, in the world as a NonSend resource (V8 runs a runtime only on the thread that made it), and runs its tasks every frame. `eval_console_command` runs a console line with access to the world, for that call only, through `globalThis.world`, a read-only global that scripts can't replace or hide (`world.rs`). Scripts see Rust's values through bevy_reflect (`reflect.rs`): booleans, numbers and strings as JavaScript's own (`i64` and `u64` always as BigInts, `isize` and `usize` always as numbers, which throw past 2^53 - 1), any other value, such as an `Entity`, as a copy in a host object of a class made at runtime for its type, whose struct fields are accessors (typed ones fast API calls). `cargo bench -p dust_v8` and `cargo bench -p dust_js` (or `bazel run -c opt //crates/v8:members_bench -- --bench`, `//crates/js:world_bench -- --bench`, and `//crates/js:dust_js_test -- --bench` for reflected values' reads, whose benchmarks are in `reflect.rs`) time scripts' reads with libtest's `#[bench]`, 100,000 reads an iteration; run them before and after a change to either crate, as reads aren't to get slower.
 
 - **`src/main.rs`** — Application entry point.
 
@@ -108,3 +108,23 @@ Shaders are written in Slang (`.slang` files) and compiled to SPIR-V via custom 
 ### Retaining a `Handle` doesn't retain the asset
 
 `Assets::insert` and `Assets::remove` replace or drop an asset while handles to it exist, and code with `Assets::get_mut` replaces the buffers inside it (`VoxMaterial::reserve`, `VoxGeometryLeafStorage::resize`). A frame's SBT records point at those buffers by device address, so changing or dropping a `VoxGeometry`, `VoxMaterial` or `VoxPalette` while a frame that reads it is on the GPU frees memory the GPU is still reading. Holding a `Handle` until the frame finishes doesn't prevent it. Not fixed yet; the rainbow demo grows its material in place and drops its old assets on every pass. This is one reason to drop `bevy_asset`.
+
+## Agent Best Practices
+
+## Comments
+- Your comments should not be there to reflect what you were thinking when you were writing the code.
+  They should rather be optimized for a human reader, written in a way that makes it easy to understand for a human.
+- Write down only what isn't obvious from the code: a non-obvious invariant, a safety condition, why a simpler-looking
+  alternative is wrong, the motivation on why the code was written this way. Do not make random references or examples
+  that are only relevant to what you're currently working on.
+- A constraint of an API goes in that API's docs, where everyone who uses it will see it,
+  not at one call site.
+- No working notes: no why-I-checked-this, no what-I-ruled-out, no future what-ifs, no narrating which path the compiler
+  takes. Those belong in your own context window.
+- Human readers have limited bandwidth, they're not going to read three full paragraphs of your comments. Your comments
+  are there to make your code easier to understand for a human. If you need to write three full paragraphs, a human will
+  most likely TLDR it.
+
+## CLAUDE.md
+- This document is for you and other Claude agents. It will be loaded by every agent working on this repository. As such,
+  you should only put information every Claude agent must know before working on this repository.

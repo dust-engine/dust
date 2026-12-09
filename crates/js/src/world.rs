@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use bevy::ecs::entity::Entity;
-use dust_v8::{Arguments, Error, Exception, Members, Scope};
+use dust_v8::{Error, Exception, Members, Scope};
 
 use crate::Scoped;
 use crate::reflect::{self, Classes, Reflected};
@@ -50,22 +50,26 @@ impl World {
             let entity = world.with(cx, |world| world.spawn_empty().id())?;
             reflect::to_js(cx, &world.classes, &entity)
         });
-        members.js_method("despawn", |world, cx, args| {
-            let entity = entity(cx, args)?;
+        members.method("despawn", |world: &World, entity: &Reflected| {
+            let entity = entity
+                .downcast_ref::<Entity>()
+                .copied()
+                .ok_or(Error::TypeError(Cow::Borrowed("not an Entity")))?;
             // Not `World::despawn`, which logs a warning if it isn't there.
-            let despawned = world.with(cx, |world| match world.get_entity_mut(entity) {
+            world.with_typed(|world| match world.get_entity_mut(entity) {
                 Ok(entity) => {
                     entity.despawn();
                     true
                 }
                 Err(_) => false,
-            })?;
-            Ok(cx.boolean(despawned))
+            })
         });
-        members.js_method("contains", |world, cx, args| {
-            let entity = entity(cx, args)?;
-            let contains = world.with(cx, |world| world.entities().contains(entity))?;
-            Ok(cx.boolean(contains))
+        members.method("contains", |world: &World, entity: &Reflected| {
+            let entity = entity
+                .downcast_ref::<Entity>()
+                .copied()
+                .ok_or(Error::TypeError(Cow::Borrowed("not an Entity")))?;
+            world.with_typed(|world| world.entities().contains(entity))
         });
     }
 
@@ -87,13 +91,4 @@ impl World {
             .with(f)
             .ok_or(Error::TypeError(Cow::Borrowed(UNAVAILABLE)))
     }
-}
-
-/// The entity a script passed first, or a `TypeError` if it's not one.
-fn entity<'s>(cx: &mut Scope<'s, '_>, mut args: Arguments<'s>) -> Result<Entity, Exception<'s>> {
-    args.next()
-        .and_then(|value| value.as_host::<Reflected>(cx))
-        .and_then(Reflected::downcast_ref::<Entity>)
-        .copied()
-        .ok_or_else(|| cx.type_error("not an Entity"))
 }

@@ -288,12 +288,12 @@ impl<'s, 'i> Scope<'s, 'i> {
         Value(v8::Number::new(&self.0, value).into())
     }
 
-    /// A BigInt, for an integer a number can't hold exactly, past 2^53.
+    /// A BigInt.
     pub fn bigint_i64(&mut self, value: i64) -> Value<'s> {
         Value(v8::BigInt::new_from_i64(&self.0, value).into())
     }
 
-    /// A BigInt, for an integer a number can't hold exactly, past 2^53.
+    /// A BigInt.
     pub fn bigint_u64(&mut self, value: u64) -> Value<'s> {
         Value(v8::BigInt::new_from_u64(&self.0, value).into())
     }
