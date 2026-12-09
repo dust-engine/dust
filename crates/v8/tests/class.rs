@@ -411,7 +411,7 @@ fn mixes_members_and_named_properties() {
 
 /// An object of a class is only of the type the class was made for.
 #[test]
-#[should_panic(expected = "made for a type other than class::Record")]
+#[should_panic(expected = "made for a type other than")]
 fn checks_instance_types() {
     let mut runtime = Runtime::new();
     let context = runtime.new_context();

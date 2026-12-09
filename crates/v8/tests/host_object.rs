@@ -590,6 +590,10 @@ fn drops_freed_objects_in_full_collections() {
 /// A host object with nothing but a number, which Rust reads back.
 struct Tag(u32);
 
+/// A host object whose value is aligned to 16 bytes, the most cppgc allows.
+#[repr(align(16))]
+struct Wide(u128);
+
 /// Rust recognizes its host objects among the values a script passes it, by
 /// their types, and reads them; anything else isn't one.
 #[test]
@@ -607,6 +611,9 @@ fn recognizes_host_objects() {
             let tag = cx.class::<Tag>("Tag", |_| {});
             let tag = cx.instance(&tag, Tag(7));
             cx.set_global("tag", tag)?;
+            let wide = cx.class::<Wide>("Wide", |_| {});
+            let wide = cx.instance(&wide, Wide(u128::MAX - 1));
+            cx.set_global("wide", wide)?;
             let which = cx.function(|cx, mut args| {
                 let value = args.next().unwrap_or_else(|| cx.undefined());
                 let kind = if value.as_host::<Answers>(cx).is_some() {
@@ -617,6 +624,8 @@ fn recognizes_host_objects() {
                     "maker".to_owned()
                 } else if let Some(tag) = value.as_host::<Tag>(cx) {
                     format!("tag {}", tag.0)
+                } else if let Some(wide) = value.as_host::<Wide>(cx) {
+                    format!("wide {}", u128::MAX - wide.0)
                 } else {
                     "none".to_owned()
                 };
@@ -630,6 +639,7 @@ fn recognizes_host_objects() {
     assert_eq!(eval("which(store)"), "store");
     assert_eq!(eval("which(maker.child)"), "maker");
     assert_eq!(eval("which(tag)"), "tag 7");
+    assert_eq!(eval("which(wide)"), "wide 1");
     assert_eq!(eval("which(which)"), "none");
     assert_eq!(eval("which({})"), "none");
     assert_eq!(eval("which(1)"), "none");

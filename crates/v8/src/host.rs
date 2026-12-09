@@ -36,7 +36,7 @@ use std::borrow::Cow;
 use std::ffi::{CStr, c_void};
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
-use std::mem::{self, MaybeUninit};
+use std::mem::{self, ManuallyDrop, MaybeUninit};
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::pin;
@@ -403,8 +403,9 @@ mod sealed {
         pub(super) fast: &'static [CFunction],
         /// The number of arguments it takes.
         pub(super) length: i32,
-        /// The closure, unless it needs no storage: its function's data.
-        pub(super) closure: Option<JSWrappedObject>,
+        /// The closure, unless it needs no storage, until the class is made,
+        /// which makes the member's data to wrap it.
+        pub(super) closure: Option<Box<dyn Closure>>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -616,18 +617,15 @@ unsafe fn return_fast<R: Returns>(
 /// signature has V8 check that it's an object of the class, and `data` the
 /// member's data, which wraps its closure if `F` needs storage; both must
 /// live for `'a`.
-unsafe fn member<'a, T: 'static, F>(
+unsafe fn member<'a, T: 'static, F: 'static>(
     isolate: &mut v8::Isolate,
     this: v8::Local<v8::Object>,
     data: v8::Local<v8::Value>,
 ) -> (&'a T, &'a F) {
     // SAFETY: the caller's.
-    let this = unsafe { JSWrappedObject::unwrapping(isolate, this) }
-        .expect("a member's receiver wraps a wrappable");
-    // SAFETY: the caller's.
     unsafe {
         (
-            this.value.cast::<T>().as_ref(),
+            JSWrappedObject::unwrap(isolate, this),
             JSWrappedObject::closure(isolate, data),
         )
     }
@@ -688,6 +686,26 @@ impl ExactSizeIterator for Arguments<'_> {}
 
 impl FusedIterator for Arguments<'_> {}
 
+/// A member's closure, until its class is made, which makes an object to
+/// wrap it, as the member's data.
+trait Closure {
+    /// An object made to wrap the closure, as its member's data.
+    fn into_data<'s>(
+        self: Box<Self>,
+        scope: &mut v8::PinScope<'s, '_>,
+    ) -> v8::Local<'s, v8::Object>;
+}
+
+impl<F: 'static> Closure for F {
+    fn into_data<'s>(
+        self: Box<Self>,
+        scope: &mut v8::PinScope<'s, '_>,
+    ) -> v8::Local<'s, v8::Object> {
+        // `Member::new` keeps only closures that need storage.
+        JSWrappedObject::data(scope, *self).unwrap()
+    }
+}
+
 /// A class's members, as [`Members`] collects them.
 #[derive(Default)]
 struct MemberList {
@@ -703,7 +721,8 @@ impl Member {
         length: i32,
         closure: F,
     ) -> Member {
-        let closure = JSWrappedObject::store(closure);
+        let closure = (!JSWrappedObject::<F>::needs_no_storage())
+            .then(|| Box::new(closure) as Box<dyn Closure>);
         Member {
             name: name.to_owned(),
             kind,
@@ -920,11 +939,7 @@ impl<'s> Scope<'s, '_> {
         ) -> &'a T {
             // SAFETY: the holder, an object of the class, wraps a `T`, and
             // stays alive while the interceptor runs.
-            unsafe {
-                let wrappable = JSWrappedObject::unwrapping(&mut cx.0, args.holder());
-                let wrappable = wrappable.expect("a host object wraps a wrappable");
-                wrappable.value.cast::<T>().as_ref()
-            }
+            unsafe { JSWrappedObject::unwrap(&mut cx.0, args.holder()) }
         }
 
         /// The name of the property an interceptor was called for, if it's a
@@ -1010,8 +1025,8 @@ impl<'s> Scope<'s, '_> {
                 .signature(signature)
                 .length(member.length)
                 .constructor_behavior(v8::ConstructorBehavior::Throw);
-            if let Some(wrappable) = member.closure {
-                builder = builder.data(wrappable.into_data(scope).into());
+            if let Some(closure) = member.closure {
+                builder = builder.data(closure.into_data(scope).into());
             }
             let function = if member.fast.is_empty() {
                 builder.build(scope)
@@ -1068,9 +1083,9 @@ impl<'s> Scope<'s, '_> {
         // allocates, as making its constructor does, which doesn't fail: V8
         // aborts when it runs out of memory.
         let wrapper = template.new_instance(scope).unwrap();
-        // The wrappable holds a `T`, the type of the class's members, as
-        // checked above.
-        JSWrappedObject::new(object).place_inside(scope, wrapper);
+        // The wrapper wraps a `T`, the type of the class's members, as checked
+        // above.
+        JSWrappedObject::wrap(scope, wrapper, object);
         Value(wrapper.into())
     }
 
@@ -1099,7 +1114,7 @@ impl<'s> Scope<'s, '_> {
             // SAFETY: V8 calls it only for a function made below, whose data
             // wraps an `F`, if it needs storage, which it keeps alive while
             // it runs.
-            let f = unsafe { JSWrappedObject::closure::<F>(&mut cx.0, args.data()) };
+            let f = unsafe { JSWrappedObject::<F>::closure(&mut cx.0, args.data()) };
             cx.callback(|cx| {
                 rv.set(f(cx, Arguments::new(args))?.0);
                 Ok(())
@@ -1112,8 +1127,8 @@ impl<'s> Scope<'s, '_> {
         // V8 wraps only objects of templates, not functions, so an object
         // made to be the function's data wraps its closure, if it needs
         // storage: a function keeps its data alive.
-        if let Some(wrappable) = JSWrappedObject::store(f) {
-            builder = builder.data(wrappable.into_data(scope).into());
+        if let Some(data) = JSWrappedObject::data(scope, f) {
+            builder = builder.data(data.into());
         }
         // Making a function without a prototype or properties only
         // allocates, which doesn't fail: V8 aborts when it runs out of memory.
@@ -1129,19 +1144,18 @@ impl<'s> Value<'s> {
         if !object.is_api_wrapper() {
             return None;
         }
-        // SAFETY: `object` is an API wrapper, and the wrappable is only read
-        // here, while `object` is in the scope.
-        let wrappable = unsafe { JSWrappedObject::unwrapping(&mut cx.0, object) }?;
-        // SAFETY: the wrappable records the type of its value, which `object`,
-        // in the scope, keeps alive.
-        (wrappable.type_id == TypeId::of::<T>())
-            .then(|| unsafe { wrappable.value.cast::<T>().as_ref() })
+        // SAFETY: `object` is an API wrapper, which the scope keeps alive.
+        let type_id = unsafe { JSWrappedObject::type_of(&mut cx.0, object) }?;
+        // SAFETY: `object` wraps a `T`, which it keeps alive as long as the
+        // scope keeps it alive.
+        (type_id == TypeId::of::<T>())
+            .then(|| unsafe { JSWrappedObject::unwrap(&mut cx.0, object) })
     }
 }
 
 /// The C++ object a host object or a function's data wraps, as V8 calls it: a
 /// garbage-collected object in V8's C++ heap (cppgc), which holds the Rust
-/// value, boxed, and drops it when the garbage collector sweeps it.
+/// value, and drops it when the garbage collector sweeps it.
 ///
 /// It holds no pointers the garbage collector traces: a Rust value can't hold
 /// JavaScript values, as none of V8's types are in this crate's API.
@@ -1153,78 +1167,76 @@ impl<'s> Value<'s> {
 /// allocates, which can be during a call to this crate, with other Rust code
 /// on the stack; but always on the runtime's thread, as cppgc runs
 /// destructors on the heap's own thread.
-struct JSWrappedObject {
-    value: NonNull<()>,
+///
+/// Every wrappable is aligned to 16 bytes, the most cppgc allows, so that its
+/// first field, its value's type, is at the same place in its allocation
+/// whatever the value's type: rusty_v8 puts it after a header of its own, at
+/// the offset its alignment gives. That lets
+/// [`type_of`](JSWrappedObject::type_of) read it from any wrappable.
+#[repr(C, align(16))]
+struct JSWrappedObject<T> {
     /// The value's type.
     type_id: TypeId,
-    /// Drops the value, and frees its box.
-    drop: unsafe fn(*mut ()),
+    // Dropped in `Drop`.
+    value: ManuallyDrop<T>,
 }
 
-impl JSWrappedObject {
-    fn new<T: 'static>(value: T) -> JSWrappedObject {
-        /// # Safety
-        ///
-        /// `value` must be the box of a `T` a `JSWrappedObject` made, which nothing
-        /// uses again.
-        unsafe fn drop_box<T>(value: *mut ()) {
-            // SAFETY: the caller's.
-            mem::drop(unsafe { Box::from_raw(value.cast::<T>()) });
-        }
-
-        JSWrappedObject {
-            value: NonNull::from(Box::leak(Box::new(value))).cast(),
+impl<T: 'static> JSWrappedObject<T> {
+    /// Has `wrapper`, an object of a template, wrap `value`, which the garbage
+    /// collector then keeps alive for as long as `wrapper`.
+    fn wrap(scope: &mut v8::PinScope, wrapper: v8::Local<v8::Object>, value: T) {
+        const {
+            assert!(
+                mem::align_of::<Self>() == 16,
+                "a host object's or a closure's alignment is at most 16 bytes",
+            )
+        };
+        // Only objects of templates' classes, which V8 calls API wrappers, can
+        // wrap a wrappable: V8 would accept another object, but not keep the
+        // wrappable alive.
+        debug_assert!(wrapper.is_api_wrapper());
+        let wrappable = JSWrappedObject {
             type_id: TypeId::of::<T>(),
-            drop: drop_box::<T>,
-        }
+            value: ManuallyDrop::new(value),
+        };
+        // V8 gives each isolate a C++ heap of its own.
+        let heap = scope.get_cpp_heap().unwrap();
+        // SAFETY: the wrappable's pointer stays on the stack, which the
+        // collector scans, until `wrapper` wraps it.
+        let wrappable = unsafe { v8::cppgc::make_garbage_collected(heap, wrappable) };
+        // SAFETY: only `JSWrappedObject`s are wrapped with this tag.
+        unsafe { v8::Object::wrap::<WRAPPABLE_TAG, Self>(scope, wrapper, &wrappable) };
     }
 
-    /// A function's or a member's `closure` in a wrappable, unless it needs
-    /// no storage ([`needs_no_storage`](Self::needs_no_storage)).
-    fn store<F: 'static>(closure: F) -> Option<JSWrappedObject> {
-        if Self::needs_no_storage::<F>() {
-            mem::forget(closure);
-            None
-        } else {
-            Some(JSWrappedObject::new(closure))
-        }
-    }
-
-    /// Whether a function's or a member's closure of the type `F` needs no
-    /// storage: it captures nothing (zero-sized) and has nothing to drop. Such a
-    /// closure isn't stored: its callbacks make a `&F` from a dangling pointer,
-    /// which is valid because `F` is zero-sized, instead of reading it from a
-    /// wrappable, and its function has no data.
-    const fn needs_no_storage<F>() -> bool {
-        mem::size_of::<F>() == 0 && !mem::needs_drop::<F>()
-    }
-
-    /// A function's or a member's closure, from its data: made from a
-    /// dangling pointer if it needs no storage
-    /// ([`needs_no_storage`](Self::needs_no_storage)), or else read from the
-    /// wrappable the data wraps.
+    /// The value `object` wraps.
     ///
     /// # Safety
     ///
-    /// Unless `F` needs no storage, `data` must wrap a wrappable of an `F`,
-    /// which lives for `'a`.
-    unsafe fn closure<'a, F>(isolate: &mut v8::Isolate, data: v8::Local<v8::Value>) -> &'a F {
-        if Self::needs_no_storage::<F>() {
-            // SAFETY: an `F` takes no memory, and there are no others.
-            return unsafe { NonNull::<F>::dangling().as_ref() };
-        }
-        let data = v8::Local::<v8::Object>::try_from(data).expect("the data is an object");
+    /// `object` must wrap a `JSWrappedObject<T>`, which it keeps alive for
+    /// `'a`.
+    unsafe fn unwrap<'a>(isolate: &mut v8::Isolate, object: v8::Local<v8::Object>) -> &'a T {
         // SAFETY: the caller's.
-        unsafe {
-            let wrappable = Self::unwrapping(isolate, data);
-            let wrappable = wrappable.expect("a function's or a member's data wraps a wrappable");
-            wrappable.value.cast::<F>().as_ref()
-        }
+        let wrappable = unsafe { v8::Object::unwrap::<WRAPPABLE_TAG, Self>(isolate, object) };
+        let wrappable = wrappable.expect("a host object or a data object wraps a wrappable");
+        // SAFETY: the caller's.
+        unsafe { &(*(wrappable.as_ref() as *const Self)).value }
     }
 
-    /// An object that only wraps the wrappable, as a function's or a member's
-    /// data.
-    fn into_data<'s>(self, scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
+    /// Whether a function's or a member's closure of the type `T` needs no
+    /// storage: it captures nothing (zero-sized) and has nothing to drop. Such a
+    /// closure isn't stored: its callbacks make a `&T` from a dangling pointer,
+    /// which is valid because `T` is zero-sized, instead of reading it from a
+    /// wrappable, and its function has no data.
+    const fn needs_no_storage() -> bool {
+        mem::size_of::<T>() == 0 && !mem::needs_drop::<T>()
+    }
+
+    /// An object made to wrap `closure`, as a function's or a member's data,
+    /// unless it needs no storage ([`needs_no_storage`](Self::needs_no_storage)).
+    fn data<'s>(scope: &mut v8::PinScope<'s, '_>, closure: T) -> Option<v8::Local<'s, v8::Object>> {
+        if Self::needs_no_storage() {
+            return None;
+        }
         let templates = scope.get_slot::<HostTemplates>().unwrap();
         let template = match &templates.data {
             Some(template) => v8::Local::new(scope, template),
@@ -1241,61 +1253,63 @@ impl JSWrappedObject {
         // Making an object of a template without properties only allocates,
         // which doesn't fail: V8 aborts when it runs out of memory.
         let data = template.new_instance(scope).unwrap();
-        self.place_inside(scope, data);
-        data
+        Self::wrap(scope, data, closure);
+        Some(data)
     }
 
-    /// Has `wrapper`, an object of a template, wrap `self`, which the garbage
-    /// collector then keeps alive for as long as `wrapper`.
-    fn place_inside(self, scope: &mut v8::PinScope, wrapper: v8::Local<v8::Object>) {
-        // Only objects of templates' classes, which V8 calls API wrappers, can
-        // wrap a wrappable: V8 would accept another object, but not keep the
-        // wrappable alive.
-        debug_assert!(wrapper.is_api_wrapper());
-        // V8 gives each isolate a C++ heap of its own.
-        let heap = scope.get_cpp_heap().unwrap();
-        // SAFETY: the wrappable's pointer stays on the stack, which the
-        // collector scans, until `wrapper` wraps it.
-        let wrappable = unsafe { v8::cppgc::make_garbage_collected(heap, self) };
-        // SAFETY: only `JSWrappedObject`s are wrapped with this tag.
-        unsafe { v8::Object::wrap::<WRAPPABLE_TAG, JSWrappedObject>(scope, wrapper, &wrappable) };
+    /// A function's or a member's closure, from its data: made from a
+    /// dangling pointer if it needs no storage
+    /// ([`needs_no_storage`](Self::needs_no_storage)), or else read from the
+    /// wrappable the data wraps.
+    ///
+    /// # Safety
+    ///
+    /// Unless `T` needs no storage, `data` must wrap a `JSWrappedObject<T>`,
+    /// which it keeps alive for `'a`.
+    unsafe fn closure<'a>(isolate: &mut v8::Isolate, data: v8::Local<v8::Value>) -> &'a T {
+        if Self::needs_no_storage() {
+            // SAFETY: a `T` takes no memory, and there are no others.
+            return unsafe { NonNull::<T>::dangling().as_ref() };
+        }
+        let data = v8::Local::<v8::Object>::try_from(data).expect("the data is an object");
+        // SAFETY: the caller's.
+        unsafe { Self::unwrap(isolate, data) }
     }
+}
 
-    /// The wrappable `object` wraps, if it's a host object, or a function's or
-    /// a member's data.
+impl JSWrappedObject<()> {
+    /// The type of the value `object` wraps, if it wraps one.
     ///
     /// # Safety
     ///
     /// `object` must be an API wrapper (`v8::Object::is_api_wrapper`), as V8
-    /// reads the wrappable's slot of any object as if it were one. The
-    /// collector owns the wrappable: `object`, which keeps it alive, must
-    /// outlive the reference.
-    unsafe fn unwrapping<'a>(
-        isolate: &mut v8::Isolate,
-        object: v8::Local<v8::Object>,
-    ) -> Option<&'a Self> {
-        // SAFETY: only `JSWrappedObject`s are wrapped with this tag.
-        let wrappable =
-            unsafe { v8::Object::unwrap::<WRAPPABLE_TAG, JSWrappedObject>(isolate, object) }?;
-        // SAFETY: the caller's.
-        Some(unsafe { &*(wrappable.as_ref() as *const JSWrappedObject) })
+    /// reads the wrappable's slot of any object as if it were one, and keep
+    /// what it wraps alive while this runs.
+    unsafe fn type_of(isolate: &mut v8::Isolate, object: v8::Local<v8::Object>) -> Option<TypeId> {
+        // SAFETY: the caller's; and any wrappable can be read as a
+        // `JSWrappedObject<()>` for its type, which it begins with, at the
+        // same offset whatever the value's type.
+        unsafe {
+            let wrappable = v8::Object::unwrap::<WRAPPABLE_TAG, Self>(isolate, object)?;
+            Some(wrappable.as_ref().type_id)
+        }
     }
 }
 
-impl Drop for JSWrappedObject {
+impl<T> Drop for JSWrappedObject<T> {
     fn drop(&mut self) {
         // The value's `Drop` runs during garbage collection, which calls this
         // from C++, where a panic can't unwind.
         let _ = panic::catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: a wrappable is dropped once, and nothing uses its value
             // after: its wrapper is gone.
-            unsafe { (self.drop)(self.value.as_ptr()) }
+            unsafe { ManuallyDrop::drop(&mut self.value) }
         }));
     }
 }
 
 // SAFETY: a wrappable holds no pointers the collector traces.
-unsafe impl v8::cppgc::GarbageCollected for JSWrappedObject {
+unsafe impl<T> v8::cppgc::GarbageCollected for JSWrappedObject<T> {
     fn trace(&self, _: &mut v8::cppgc::Visitor) {}
 
     fn get_name(&self) -> &'static CStr {
