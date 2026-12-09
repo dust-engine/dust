@@ -10,12 +10,13 @@
 //! ([`Runtime::run_tasks`]), such as the garbage collector's, which drop the
 //! host objects it has freed.
 //!
-//! Scripts' calls to `console`, such as `console.log`, log through `tracing`,
-//! with the target `js`, as the rest of the game does (`console`).
+//! While a console is attached ([`Runtime::attach_console`]), scripts' calls
+//! to `console`, such as `console.log`, log through `tracing`, with the
+//! target [`TARGET`], as the rest of the game does (`console`).
 //!
-//! It also makes the console's context. [`eval_console_command`] runs a
-//! script there with a mutable borrow of the world, scoped to that call
-//! ([`Scoped`]), as `globalThis.world`.
+//! It also makes the console's context, a NonSend [`Console`]. In
+//! [`with_console`], the console's scripts have a mutable borrow of the
+//! world, scoped to that call ([`Scoped`]), as `globalThis.world`.
 //!
 //! Scripts see Rust's values through reflection: any value Bevy reflects,
 //! such as an entity, has a class of its type, made at runtime (`reflect`).
@@ -35,8 +36,11 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 use bevy::prelude::*;
-pub use dust_v8::Context;
+pub use console::{REPLAY_TARGET, TARGET, take_logged_parts};
 use dust_v8::{Access, Scope};
+pub use dust_v8::{
+    Context, Evaluation, InspectedContext, ObjectId, Part, Properties, RemoteObject, Style, Styled,
+};
 
 /// The game's JavaScript runtime: a [`dust_v8::Runtime`], with what this crate
 /// makes in it, which works only in it: the classes of reflected values
@@ -46,21 +50,67 @@ pub struct Runtime {
     runtime: dust_v8::Runtime,
     /// The classes of reflected values, made in `runtime`.
     classes: Rc<reflect::Classes>,
+    /// How many consoles are attached ([`Runtime::attach_console`]).
+    consoles: usize,
 }
 
 impl Runtime {
     pub fn new() -> Runtime {
         let mut runtime = dust_v8::Runtime::new();
-        runtime.set_console_handler(console::Logger::default().into_handler());
+        let mut logger = console::Logger::default();
+        runtime
+            .inspector()
+            .set_console_handler(move |message| logger.log(message));
         Runtime {
             runtime,
             classes: Rc::default(),
+            consoles: 0,
         }
     }
 
-    /// Makes a context, as [`dust_v8::Runtime::new_context`] does.
+    /// The runtime's inspector. Attach a console with
+    /// [`Runtime::attach_console`], which counts the consoles attached, rather
+    /// than with the inspector's own `attach`.
+    pub fn inspector(&mut self) -> dust_v8::Inspector<'_> {
+        self.runtime.inspector()
+    }
+
+    /// Attaches a console, such as DevTools' while its tab is shown, as
+    /// opening a browser's DevTools does. While any is attached, scripts'
+    /// calls to `console` log through `tracing`, starting with those V8 kept
+    /// from before ([`dust_v8::Inspector::attach`]), and their values stay
+    /// alive, for the consoles to explore, until a console is cleared. Each
+    /// console attached detaches with [`Runtime::detach_console`].
+    pub fn attach_console(&mut self) {
+        self.consoles += 1;
+        if self.consoles == 1 {
+            self.runtime.inspector().attach();
+        }
+    }
+
+    /// Detaches a console that [`Runtime::attach_console`] attached. Once
+    /// none is, the values kept for them are let go of, and scripts' calls to
+    /// `console` are kept by V8, the last 1000, for the next console.
+    pub fn detach_console(&mut self) {
+        self.consoles = self.consoles.saturating_sub(1);
+        if self.consoles == 0 {
+            self.runtime.inspector().detach();
+        }
+    }
+
+    /// Makes a context, as [`dust_v8::Runtime::new_context`] does, whose
+    /// `console` logs through `tracing` while a console is attached, as every
+    /// context of the runtime's does.
     pub fn new_context(&mut self) -> Context {
-        self.runtime.new_context()
+        self.new_inspected_context().0
+    }
+
+    /// Makes a context whose `console` logs, and the inspector's handle to
+    /// it, by which a console evaluates lines in it.
+    fn new_inspected_context(&mut self) -> (Context, InspectedContext) {
+        let context = self.runtime.new_context();
+        let inspected = self.runtime.inspector().inspect(&context);
+        (context, inspected)
     }
 
     /// Runs `f` in `context`, as [`dust_v8::Runtime::enter`] does.
@@ -106,15 +156,20 @@ impl Plugin for JsPlugin {
     }
 }
 
-/// The console's context, a NonSend resource, with its `world`.
-struct Console {
+/// The console's context, a NonSend resource, with its `world`, which its
+/// scripts can use in [`with_console`].
+pub struct Console {
+    /// Kept for as long as the console, as the inspector holds the context
+    /// only weakly.
     context: Context,
+    /// The inspector's handle to `context`, in which it evaluates lines.
+    inspected: InspectedContext,
     /// The world, for the console's `world`, while a line runs.
     world: Rc<Scoped<World>>,
 }
 impl Console {
-    pub fn new(runtime: &mut Runtime) -> Self {
-        let context = runtime.new_context();
+    fn new(runtime: &mut Runtime) -> Self {
+        let (context, inspected) = runtime.new_inspected_context();
         let scoped = Rc::new(Scoped::default());
         let object = world::World::new(scoped.clone(), runtime.classes.clone());
         runtime
@@ -127,30 +182,54 @@ impl Console {
             .expect("a new context has no `world`");
         Console {
             context,
+            inspected,
             world: scoped,
         }
     }
+
+    /// The console's context, in which Rust can run scripts
+    /// ([`Runtime::enter`]), whose `world` works in [`with_console`].
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// The inspector's handle to the console's context, in which it
+    /// evaluates the console's lines ([`dust_v8::Inspector::evaluate`]).
+    pub fn inspected(&self) -> &InspectedContext {
+        &self.inspected
+    }
 }
 
-/// Runs `source` in the console's context, as
-/// [`Scope::eval`](dust_v8::Scope::eval) does, with `world` available to its
-/// scripts, through `globalThis.world`, for the duration of this call. The
-/// console has one `world` object, a read-only global, which scripts can't
-/// replace or hide, and which can access the world only during a call. The
-/// runtime and the console are removed from the world during the call, and
-/// inserted again after.
+/// Runs `f` with the runtime and the console, with the world available to
+/// the console's `world`, and to host objects' accessors, for the duration of
+/// the call. Run in it what may run scripts or read host objects: evaluating
+/// the console's lines, listing properties, calling getters, and attaching a
+/// console, whose replay previews the values it shows. The runtime and the
+/// console are removed from the world during the call, and inserted again
+/// after.
 ///
 /// Panics if the world has no [`JsPlugin`], or if it's called on a thread
 /// other than the app's.
-pub fn eval_console_command(world: &mut World, source: &str) -> Result<String, String> {
+pub fn with_console<R>(world: &mut World, f: impl FnOnce(&mut Runtime, &Console) -> R) -> R {
     let mut runtime = world.remove_non_send::<Runtime>().unwrap();
     let console = world.remove_non_send::<Console>().unwrap();
-    let result = console.world.set(world, || {
-        runtime.enter(&console.context, |cx| cx.eval(source))
-    });
+    let result = console.world.set(world, || f(&mut runtime, &console));
     world.insert_non_send(console);
     world.insert_non_send(runtime);
     result
+}
+
+/// Runs `source` in the console's context, as [`dust_v8::Inspector::evaluate`]
+/// does, in [`with_console`], and returns its value as text, or what it
+/// threw, or why it couldn't finish, such as when no console is attached.
+pub fn eval_console_command(world: &mut World, source: &str) -> Result<String, String> {
+    let evaluation = with_console(world, |runtime, console| {
+        runtime.inspector().evaluate(console.inspected(), source)
+    })?;
+    match evaluation.thrown {
+        true => Err(evaluation.text()),
+        false => Ok(evaluation.text()),
+    }
 }
 
 /// A `&mut T` scoped to a call, such as the world for scripts: [`set`]
@@ -218,6 +297,12 @@ mod tests {
 
     use super::*;
 
+    /// The first line of what a line threw, without the stack after it.
+    fn first_line(result: Result<String, String>) -> String {
+        let thrown = result.unwrap_err();
+        thrown.lines().next().unwrap_or_default().to_owned()
+    }
+
     #[derive(Resource, Default)]
     struct Answer(Option<String>);
 
@@ -245,6 +330,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(JsPlugin);
         let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
         let count = |world: &mut World| -> f64 {
             eval_console_command(world, "world.entityCount")
                 .unwrap()
@@ -255,16 +341,21 @@ mod tests {
         world.spawn_empty();
         world.spawn_empty();
         assert_eq!(count(world) - before, 2.0);
-        assert_eq!(eval_console_command(world, "world").unwrap(), "#<World>");
+        // A preview, which reads the world's accessors.
+        let preview = eval_console_command(world, "world").unwrap();
+        assert_eq!(
+            preview,
+            format!("World {{entityCount: {}}}", world.entity_count())
+        );
         // Read-only: assigning it does nothing, or throws in strict code.
         assert_eq!(
             eval_console_command(world, "world = 1; typeof world").unwrap(),
             "object"
         );
-        let thrown = eval_console_command(world, "'use strict'; world = 1").unwrap_err();
+        let thrown = first_line(eval_console_command(world, "'use strict'; world = 1"));
         assert!(thrown.starts_with("TypeError: "), "{thrown}");
         // Nor can a declaration hide it from the lines after.
-        let thrown = eval_console_command(world, "let world = 1").unwrap_err();
+        let thrown = first_line(eval_console_command(world, "let world = 1"));
         assert!(thrown.starts_with("SyntaxError: "), "{thrown}");
         assert_eq!(
             eval_console_command(world, "typeof world").unwrap(),
@@ -287,8 +378,9 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(JsPlugin);
         let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
         eval_console_command(world, "var e = world.spawn()").unwrap();
-        assert_eq!(eval_console_command(world, "e").unwrap(), "[object Entity]");
+        assert_eq!(eval_console_command(world, "e").unwrap(), "Entity {}");
         let spawned = eval_console_command(world, "String(e)").unwrap();
         let found = world
             .query::<Entity>()
@@ -322,7 +414,7 @@ mod tests {
             "world.contains(world)",
         ] {
             assert_eq!(
-                eval_console_command(world, source).unwrap_err(),
+                first_line(eval_console_command(world, source)),
                 "TypeError: argument 1 isn't an object of the type the method takes",
                 "{source}"
             );
@@ -346,6 +438,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(JsPlugin).init_resource::<Despawned>();
         let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
         world.add_observer(|_: On<Despawn<Marked>>, mut commands: Commands| {
             commands.queue(|world: &mut World| world.resource_mut::<Despawned>().0 += 1);
         });
@@ -406,6 +499,7 @@ mod tests {
             .register_type::<first::Twin>()
             .register_type::<second::Twin>();
         let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
         let owner = world.spawn_empty().id();
         world.insert_resource(Score {
             points: 3,
@@ -416,7 +510,7 @@ mod tests {
         let eval = eval_console_command;
         assert_eq!(
             eval(world, "var s = world.resource('Score'); s").unwrap(),
-            "[object Score]"
+            "Score {points: 3, ratio: 0.5, name: 'hi', owner: Entity}"
         );
         assert_eq!(
             eval(world, "[s.points, s.ratio, s.name, s.owner].join()").unwrap(),
@@ -452,7 +546,7 @@ mod tests {
             ("world.resource(1)", "not a type's name"),
         ] {
             assert_eq!(
-                eval(world, source).unwrap_err(),
+                first_line(eval(world, source)),
                 format!("TypeError: {thrown}"),
                 "{source}"
             );
@@ -460,8 +554,8 @@ mod tests {
 
         let score = world.remove_resource::<Score>().unwrap();
         let removed = "TypeError: the resource isn't in the world";
-        assert_eq!(eval(world, "s.points").unwrap_err(), removed);
-        assert_eq!(eval(world, "s.name").unwrap_err(), removed);
+        assert_eq!(first_line(eval(world, "s.points")), removed);
+        assert_eq!(first_line(eval(world, "s.name")), removed);
         assert_eq!(eval(world, "world.resource('Score')").unwrap(), "null");
         world.insert_resource(score);
         assert_eq!(eval(world, "s.points").unwrap(), "9");
@@ -470,7 +564,7 @@ mod tests {
         let console = world.remove_non_send::<Console>().unwrap();
         assert_eq!(
             runtime
-                .enter(&console.context, |cx| cx.eval("s.points"))
+                .enter(console.context(), |cx| cx.eval("s.points"))
                 .unwrap_err(),
             "TypeError: the world isn't available here"
         );
@@ -485,6 +579,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(JsPlugin);
         let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
         eval_console_command(world, "var kept = world.spawn()").unwrap();
         assert_eq!(
             eval_console_command(
@@ -503,6 +598,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(JsPlugin);
         let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
         let count = world.entity_count();
         let hot = "(function () { let count; for (let i = 0; i < 100000; i++) \
                    count = world.entityCount; return count; })()";
@@ -515,6 +611,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(JsPlugin);
         let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
         eval_console_command(world, "world").unwrap();
         let mut runtime = world.non_send_mut::<Runtime>();
         let context = runtime.new_context();
@@ -533,6 +630,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(JsPlugin);
         let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
         eval_console_command(world, "var kept = world").unwrap();
         assert_eq!(
             eval_console_command(world, "kept === world && typeof kept.entityCount").unwrap(),
@@ -543,12 +641,46 @@ mod tests {
         let console = world.remove_non_send::<Console>().unwrap();
         assert_eq!(
             runtime
-                .enter(&console.context, |cx| cx.eval("world.entityCount"))
+                .enter(console.context(), |cx| cx.eval("world.entityCount"))
                 .unwrap_err(),
             unavailable
         );
         world.insert_non_send(console);
         world.insert_non_send(runtime);
+    }
+
+    /// The console explores what its lines show, the world's host objects
+    /// with the world available to them, until it's cleared.
+    #[test]
+    fn console_explores_values() {
+        let mut app = App::new();
+        app.add_plugins(JsPlugin);
+        let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
+        let shown = with_console(world, |runtime, console| {
+            runtime.inspector().evaluate(console.inspected(), "world")
+        })
+        .unwrap()
+        .value;
+        let id = shown.object_id.unwrap();
+        let properties = |world: &mut World| {
+            with_console(world, |runtime, _| runtime.inspector().properties(&id))
+        };
+        let listed = properties(world).unwrap();
+        // A host object's members, which it inherits, read when listed.
+        let count = listed
+            .properties
+            .iter()
+            .find(|property| property.name == "entityCount")
+            .and_then(|property| property.value.as_ref())
+            .expect("the world's members");
+        assert_eq!(
+            count.preview(false).text(),
+            world.entity_count().to_string()
+        );
+
+        world.non_send_mut::<Runtime>().inspector().clear();
+        assert!(properties(world).is_err());
     }
 
     /// A value set is borrowed one borrow at a time, and unavailable after

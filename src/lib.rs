@@ -20,9 +20,10 @@ use pumicite::Allocator;
 
 use dust_character::{Character, CharacterCamera, CharacterPlugin, View, ViewChanged};
 use gpui::{AppContext as _, Focusable as _, ParentElement as _, Styled as _};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{EnvFilter, Layer as _};
 
 #[derive(Component)]
 struct MovingTeapot {
@@ -193,7 +194,15 @@ fn init_logging() -> dust_devtools::ConsoleLog {
     let directives = std::env::var(EnvFilter::DEFAULT_ENV).unwrap_or_default();
     tracing_subscriber::registry()
         .with(EnvFilter::new(format!("info,{directives}")))
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                // The scripts' calls to `console` that a console attaching
+                // replays, which stderr showed, or wasn't to.
+                .with_filter(filter_fn(|metadata| {
+                    metadata.target() != dust_js::REPLAY_TARGET
+                })),
+        )
         .with(console_layer)
         .init();
     console_log

@@ -15,7 +15,7 @@
 extern crate test;
 
 use bevy::prelude::*;
-use dust_js::{JsPlugin, eval_console_command};
+use dust_js::{JsPlugin, eval_console_command, with_console};
 use test::Bencher;
 
 /// Reads in an iteration.
@@ -44,6 +44,7 @@ fn bench(b: &mut Bencher, setup: &str, expression: &str) {
     for _ in existing..ENTITIES {
         world.spawn_empty();
     }
+    with_console(world, |runtime, _| runtime.attach_console());
     eval_console_command(world, setup).unwrap();
     let define = format!(
         "globalThis.read = function () {{ let sum = 0; \

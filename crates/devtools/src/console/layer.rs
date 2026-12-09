@@ -1,6 +1,7 @@
 //! The `tracing` layer that copies log messages into the console.
 
 use std::fmt::{self, Write as _};
+use std::sync::Arc;
 
 use bevy::platform::time::Instant;
 use tracing::field::{self as tracing_field, Visit};
@@ -23,7 +24,10 @@ use super::{ConsoleMessage, Field, MessageKind, Source, SpanContext, ValueKind};
 /// - `source.file` and `source.line`, where the code that logged the
 ///   message is, in place of the event's own, as for a script's message;
 /// - `console.clear`, which has the console clear its rows before it shows
-///   the message.
+///   the message;
+/// - `console.replay`, which has the console drop its scripts' rows
+///   (`dust_js::TARGET` and `dust_js::REPLAY_TARGET`), which the replay after
+///   it shows again; the message isn't shown.
 pub struct ConsoleLayer {
     pub(super) messages: async_broadcast::Sender<ConsoleMessage>,
     /// When logging started; message times count from it.
@@ -90,6 +94,7 @@ where
                 "source.file" => file = Some(field.value.clone()),
                 "source.line" => line = field.value.parse().ok(),
                 "console.clear" => kind = MessageKind::Clear,
+                "console.replay" => kind = MessageKind::Replay,
                 _ => return true,
             }
             false
@@ -110,6 +115,12 @@ where
                 })
                 .collect()
         });
+        // A script's message's values, which dust_js hands over while it
+        // logs the message.
+        let values = match metadata.target() {
+            dust_js::TARGET | dust_js::REPLAY_TARGET => dust_js::take_logged_parts().map(Arc::new),
+            _ => None,
+        };
         let message = ConsoleMessage {
             kind,
             text,
@@ -122,6 +133,7 @@ where
                 line,
                 thread: std::thread::current().name().map(str::to_owned),
             }),
+            values,
             time: self.startup.elapsed(),
         };
         // Full, the channel drops its oldest message instead. Fails only once

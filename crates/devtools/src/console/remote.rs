@@ -53,8 +53,8 @@ use uds_windows::UnixStream;
 
 #[cfg(windows)]
 use self::windows::UnixListener;
-use super::ConsoleLog;
 use super::command;
+use super::{Attachment, ConsoleLog};
 
 /// Runs the console commands sent to a Unix domain socket at the path
 /// `DUST_CONSOLE_SOCKET` names, if it's set, for as long as the app runs, and
@@ -140,9 +140,12 @@ async fn accept(listener: Async<UnixListener>, log: ConsoleLog, cx: &mut AsyncAp
                 continue;
             }
         };
-        // The messages logged from now on.
+        // The messages logged from now on, starting with the scripts' calls
+        // to `console` that the console attaching replays.
         let logs = log.messages.activate_cloned();
+        let attachment = cx.update(Attachment::new);
         cx.spawn(async move |cx| {
+            let _attachment = attachment;
             // What to write: the responses to the lines read, and the messages
             // logged, which the `ConsoleLayer` broadcasts as they're logged.
             let (response_sender, responses) = futures_channel::mpsc::unbounded();
@@ -165,13 +168,13 @@ async fn accept(listener: Async<UnixListener>, log: ConsoleLog, cx: &mut AsyncAp
                     let line = line.strip_suffix(b"\r").unwrap_or(line);
                     let line = String::from_utf8_lossy(line);
                     let response = if line.trim().is_empty() {
-                        Ok(String::new())
+                        ("ok", String::new())
                     } else {
-                        command::run(&line, cx).await
-                    };
-                    let response = match response {
-                        Ok(output) => ("ok", output),
-                        Err(error) => ("err", error),
+                        match command::run(&line, cx).await {
+                            Ok(evaluation) if evaluation.thrown => ("err", evaluation.text()),
+                            Ok(evaluation) => ("ok", evaluation.text()),
+                            Err(error) => ("err", error),
+                        }
                     };
                     response_sender.unbounded_send(response).ok();
                 }

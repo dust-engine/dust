@@ -21,26 +21,33 @@
 
 mod command;
 mod format;
+mod inspect;
 mod layer;
 mod remote;
 #[cfg(test)]
 mod tests;
+mod tree;
 mod ui;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use async_broadcast::{InactiveReceiver, Receiver, TryRecvError};
 use bevy::platform::time::Instant;
+use dust_js::{ObjectId, Part};
+use dust_ui::BevyChannel;
 use futures_util::StreamExt as _;
-use gpui::{Context, Task};
+use gpui::{Context, EventEmitter, Task};
 use tracing::Level;
 
 pub use layer::ConsoleLayer;
 pub use remote::serve_console_socket;
 pub(crate) use ui::{ClearConsole, ConsoleView};
+
+use inspect::{Inspection, Loadable, NodeKey};
 
 /// Makes the `tracing` layer that copies log messages into the DevTools
 /// console, and the [`ConsoleLog`] to listen to it with. Add the layer to the
@@ -124,6 +131,10 @@ enum MessageKind {
     Output,
     /// What a line threw, or why it couldn't run.
     CommandError,
+    /// A console attached, which replays the scripts' calls to `console`, as
+    /// rows that replace the scripts' rows the console shows (`console.replay`
+    /// field). Not shown itself.
+    Replay,
     /// A log message that clears the rows before it (`console.clear`
     /// field).
     Clear,
@@ -141,6 +152,9 @@ pub(crate) struct ConsoleMessage {
     spans: Vec<SpanContext>,
     /// Where a log message was logged; `None` for commands and their output.
     source: Option<Source>,
+    /// A script's message's text and values, which the console shows to be
+    /// explored; or a line's value, or what it threw.
+    values: Option<Arc<Vec<Part>>>,
     /// When the message arrived, since logging started.
     time: Duration,
 }
@@ -193,8 +207,19 @@ impl ConsoleMessage {
             fields: Vec::new(),
             spans: Vec::new(),
             source: None,
+            values: None,
             time: startup.elapsed(),
         }
+    }
+
+    /// Whether it's a script's call to `console`.
+    fn is_script(&self) -> bool {
+        self.source.as_ref().is_some_and(|source| {
+            matches!(
+                source.target.as_str(),
+                dust_js::TARGET | dust_js::REPLAY_TARGET
+            )
+        })
     }
 
     /// Whether `self` repeats `previous`: the same content, logged from the
@@ -211,6 +236,8 @@ impl ConsoleMessage {
             && self.text == previous.text
             && self.fields == previous.fields
             && self.spans == previous.spans
+            // Values are each explored on their own.
+            && self.values == previous.values
     }
 
     /// Whether the text, a field value or the target contains `needle`,
@@ -259,7 +286,7 @@ impl Scope {
             MessageKind::Log(Level::INFO) => Scope::Infos,
             MessageKind::Log(Level::DEBUG) => Scope::Debugs,
             MessageKind::Log(_) => Scope::Traces,
-            MessageKind::Clear => Scope::Infos,
+            MessageKind::Clear | MessageKind::Replay => Scope::Infos,
             MessageKind::Command | MessageKind::Output | MessageKind::CommandError => {
                 Scope::Evaluations
             }
@@ -289,6 +316,31 @@ impl Scope {
         }
     }
 }
+
+/// A console attached to the game's scripts for as long as it's kept
+/// (`dust_js::Runtime::attach_console`): the Console tab while it's shown, and each
+/// connection to the console's socket.
+pub(crate) struct Attachment(BevyChannel);
+
+impl Attachment {
+    /// `None` without a game, as in tests.
+    pub(crate) fn new(cx: &mut gpui::App) -> Option<Attachment> {
+        let bevy = cx.try_global::<BevyChannel>()?.clone();
+        bevy.update(|world| dust_js::with_console(world, |runtime, _| runtime.attach_console()));
+        Some(Attachment(bevy))
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        self.0
+            .update(|world| world.non_send_mut::<dust_js::Runtime>().detach_console());
+    }
+}
+
+/// Emitted when a row's values show more or less of their trees, which
+/// changes the row's height.
+pub(crate) struct RowChanged(pub u64);
 
 /// What the console has received, for as long as the app runs: the rows of
 /// the messages logged and the lines run at the prompt, and the prompt's
@@ -358,11 +410,25 @@ impl Console {
             let result = command::run(&line, cx).await;
             console
                 .update(cx, |console, cx| {
-                    let (kind, text) = match result {
-                        Ok(output) => (MessageKind::Output, output),
-                        Err(error) => (MessageKind::CommandError, error),
+                    let message = match result {
+                        Ok(evaluation) => {
+                            let kind = match evaluation.thrown {
+                                true => MessageKind::CommandError,
+                                false => MessageKind::Output,
+                            };
+                            let text = evaluation.text();
+                            let mut message =
+                                ConsoleMessage::evaluation(kind, text, console.startup);
+                            message.values =
+                                Some(Arc::new(vec![Part::Value(Box::new(evaluation.value))]));
+                            message
+                        }
+                        Err(error) => ConsoleMessage::evaluation(
+                            MessageKind::CommandError,
+                            error,
+                            console.startup,
+                        ),
                     };
-                    let message = ConsoleMessage::evaluation(kind, text, console.startup);
                     console.show(message, cx);
                 })
                 .ok();
@@ -387,9 +453,128 @@ impl Console {
         cx.notify();
     }
 
+    /// Clears the rows, and has the game let go of the values they showed.
     fn clear(&mut self, cx: &mut Context<Self>) {
-        self.transcript.rows.clear();
+        self.transcript.clear();
+        if let Some(bevy) = cx.try_global::<BevyChannel>() {
+            bevy.update(|world| world.non_send_mut::<dust_js::Runtime>().inspector().clear());
+        }
         cx.notify();
+    }
+
+    /// Expands the node `key`, or collapses it if it's expanded. Expanding an
+    /// object for the first time has the game list its children.
+    fn toggle_node(&mut self, key: NodeKey, object: Option<ObjectId>, cx: &mut Context<Self>) {
+        let inspection = &mut self.transcript.inspection;
+        let serial = key.serial;
+        if !inspection.expanded.remove(&key) {
+            inspection.expanded.insert(key);
+            if let Some(object) = object
+                && !inspection.children.contains_key(&object)
+            {
+                inspection
+                    .children
+                    .insert(object.clone(), Loadable::Loading);
+                let id = object.clone();
+                self.load(
+                    serial,
+                    move |world| {
+                        dust_js::with_console(world, |runtime, _| {
+                            runtime.inspector().properties(&id)
+                        })
+                    },
+                    move |console, result| {
+                        let children = result
+                            .map(|properties| Arc::new(inspect::children(&object, properties)));
+                        console
+                            .transcript
+                            .inspection
+                            .children
+                            .insert(object, loaded(children));
+                    },
+                    cx,
+                );
+            }
+        }
+        cx.emit(RowChanged(serial));
+        cx.notify();
+    }
+
+    /// Calls the getter of `owner`'s property `name`, as clicking its
+    /// `(...)` does.
+    fn invoke_getter(
+        &mut self,
+        serial: u64,
+        owner: ObjectId,
+        getter: ObjectId,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (owner.clone(), name);
+        let getters = &mut self.transcript.inspection.getters;
+        if getters.contains_key(&key) {
+            return;
+        }
+        getters.insert(key.clone(), Loadable::Loading);
+        self.load(
+            serial,
+            move |world| {
+                dust_js::with_console(world, |runtime, _| {
+                    runtime.inspector().invoke_getter(&owner, &getter)
+                })
+            },
+            move |console, result| {
+                console
+                    .transcript
+                    .inspection
+                    .getters
+                    .insert(key, loaded(result));
+            },
+            cx,
+        );
+        cx.emit(RowChanged(serial));
+        cx.notify();
+    }
+
+    /// Runs `call` on the Bevy thread, then `done` with what it returned, if
+    /// the console hasn't been cleared since, and has the row `serial` show
+    /// it.
+    fn load<T: Send + 'static>(
+        &mut self,
+        serial: u64,
+        call: impl FnOnce(&mut bevy::ecs::world::World) -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&mut Console, Result<T, String>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bevy) = cx.try_global::<BevyChannel>().cloned() else {
+            return;
+        };
+        let clears = self.transcript.clears;
+        cx.spawn(async move |console, cx| {
+            let result = bevy
+                .run(call)
+                .await
+                .unwrap_or_else(|| Err("the game has exited".to_owned()));
+            console
+                .update(cx, |console, cx| {
+                    if console.transcript.clears == clears {
+                        done(console, result);
+                        cx.emit(RowChanged(serial));
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+}
+
+impl EventEmitter<RowChanged> for Console {}
+
+fn loaded<T>(result: Result<T, String>) -> Loadable<T> {
+    match result {
+        Ok(value) => Loadable::Loaded(value),
+        Err(error) => Loadable::Failed(error),
     }
 }
 
@@ -406,6 +591,11 @@ struct Transcript {
     received: [bool; Scope::ALL.len()],
     /// The lines submitted at the prompt, oldest first.
     history: Vec<String>,
+    /// What the rows' values show of their trees.
+    inspection: Inspection,
+    /// How many times the console has been cleared, after which what the game
+    /// returns for the values before is dropped.
+    clears: u64,
 }
 
 struct Row {
@@ -420,8 +610,16 @@ struct Row {
 
 impl Transcript {
     fn push(&mut self, message: ConsoleMessage) {
-        if message.kind == MessageKind::Clear {
-            self.rows.clear();
+        match message.kind {
+            // `console.clear()`, which has the game let go of the values
+            // itself.
+            MessageKind::Clear => self.clear(),
+            MessageKind::Replay => {
+                self.rows.retain(|row| !row.message.is_script());
+                self.forget_values();
+                return;
+            }
+            _ => {}
         }
         self.received[Scope::of(message.kind) as usize] = true;
         self.pushed += 1;
@@ -439,6 +637,19 @@ impl Transcript {
             count: 1,
             serial: self.pushed,
         });
+    }
+
+    /// Removes the rows, and forgets what their values showed.
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.forget_values();
+    }
+
+    /// Forgets what the rows' values showed, which the game has let go of,
+    /// and drops what it returns for them from now on.
+    fn forget_values(&mut self) {
+        self.inspection = Inspection::default();
+        self.clears += 1;
     }
 
     /// The row numbered `serial`, if the console still has it.

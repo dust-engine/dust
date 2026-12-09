@@ -20,9 +20,10 @@ use gpui_component::{
 
 use tracing::Level;
 
+use super::tree::Tree;
 use super::{
-    Console, ConsoleMessage, Field, MessageKind, Recall, Scope, ValueKind, filter_default_allows,
-    shows,
+    Attachment, Console, ConsoleMessage, Field, MessageKind, Recall, RowChanged, Scope, ValueKind,
+    filter_default_allows, shows,
 };
 
 // Bound to ⌘K in the "Console" key context.
@@ -32,7 +33,7 @@ actions!(dust_devtools_console, [ClearConsole]);
 const ICON_WIDTH: f32 = 14.0;
 
 /// Line height of the rows, in rems.
-const LINE_HEIGHT: f32 = 1.25;
+pub(super) const LINE_HEIGHT: f32 = 1.25;
 
 /// A box as tall as a row's first line of text, centering what it holds on
 /// that line, for the icons before the message.
@@ -66,6 +67,8 @@ pub(crate) struct ConsoleView {
     /// is made and when a line is submitted.
     scroll_to_bottom: bool,
     _subscriptions: Vec<Subscription>,
+    /// Attaches the console to the game's scripts while the tab is shown.
+    _attachment: Option<Attachment>,
 }
 
 impl ConsoleView {
@@ -78,6 +81,12 @@ impl ConsoleView {
         let subscriptions = vec![
             cx.observe(&console, |this, _, cx| {
                 this.dirty = true;
+                cx.notify();
+            }),
+            cx.subscribe(&console, |this, _, RowChanged(serial), cx| {
+                if let Ok(ix) = this.shown.binary_search(serial) {
+                    this.list.remeasure_items(ix..ix + 1);
+                }
                 cx.notify();
             }),
             cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
@@ -121,6 +130,7 @@ impl ConsoleView {
             dirty: true,
             scroll_to_bottom: true,
             _subscriptions: subscriptions,
+            _attachment: Attachment::new(cx),
         }
     }
 
@@ -336,8 +346,23 @@ impl ConsoleView {
             MessageKind::Log(Level::WARN) => theme.warning.opacity(0.15),
             _ => gpui::transparent_black(),
         };
-        let expandable = message.source.is_some();
-        let mut summary = v_flex().flex_1().min_w_0().child(summary(message, theme));
+        // A script's message, or a line's value, shows its values to explore
+        // in place of the details of a log message.
+        let expandable = message.source.is_some() && message.values.is_none();
+        let mut summary = v_flex().flex_1().min_w_0();
+        summary = match &message.values {
+            Some(parts) => {
+                let tree = Tree {
+                    inspection: &transcript.inspection,
+                    console: self.console.downgrade(),
+                    theme,
+                    serial,
+                    color: text_color(message.kind, theme),
+                };
+                summary.child(tree.parts(parts, message.kind == MessageKind::Output))
+            }
+            None => summary.child(summary_text(message, theme)),
+        };
         if expanded {
             summary = summary.children(details(message, theme));
         }
@@ -355,7 +380,8 @@ impl ConsoleView {
             .border_color(theme.border)
             .text_sm()
             .line_height(rems(LINE_HEIGHT))
-            // Lines of JavaScript and their values in monospace, as code.
+            // Lines of JavaScript, their values and scripts' messages in
+            // monospace, as code.
             .when(!expandable, |row| {
                 row.font_family(theme.mono_font_family.clone())
             })
@@ -389,11 +415,17 @@ impl ConsoleView {
             })
             .child(summary)
             .children(message.source.as_ref().map(|source| {
+                // A script's message by the script's location, as in a
+                // browser.
+                let label = match (&message.values, &source.file, source.line) {
+                    (Some(_), Some(file), Some(line)) => format!("{file}:{line}"),
+                    _ => source.target.clone(),
+                };
                 div()
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(SharedString::from(source.target.clone()))
+                    .child(SharedString::from(label))
             }))
             .into_any_element()
     }
@@ -426,15 +458,20 @@ impl Render for ConsoleView {
     }
 }
 
-/// The message followed by its fields as `name=value`, like the log lines on
-/// stderr.
-fn summary(message: &ConsoleMessage, theme: &Theme) -> StyledText {
-    let color = match message.kind {
+/// The color of a message's text.
+fn text_color(kind: MessageKind, theme: &Theme) -> Hsla {
+    match kind {
         MessageKind::Log(Level::ERROR) | MessageKind::CommandError => theme.danger,
         MessageKind::Log(Level::WARN) => theme.warning,
         MessageKind::Log(Level::TRACE) => theme.muted_foreground,
         _ => theme.foreground,
-    };
+    }
+}
+
+/// The message followed by its fields as `name=value`, like the log lines on
+/// stderr.
+fn summary_text(message: &ConsoleMessage, theme: &Theme) -> StyledText {
+    let color = text_color(message.kind, theme);
     let mut text = Highlighted::default();
     text.push(&message.text, color);
     for field in &message.fields {
@@ -523,13 +560,24 @@ fn push_value(text: &mut Highlighted, field: &Field, theme: &Theme) {
 
 /// Text built from colored pieces.
 #[derive(Default)]
-struct Highlighted {
+pub(super) struct Highlighted {
     text: String,
     highlights: Vec<(std::ops::Range<usize>, HighlightStyle)>,
 }
 
 impl Highlighted {
-    fn push(&mut self, piece: &str, color: Hsla) {
+    pub(super) fn append(&mut self, other: Highlighted) {
+        let start = self.text.len();
+        self.text.push_str(&other.text);
+        self.highlights.extend(
+            other
+                .highlights
+                .into_iter()
+                .map(|(range, style)| (range.start + start..range.end + start, style)),
+        );
+    }
+
+    pub(super) fn push(&mut self, piece: &str, color: Hsla) {
         let start = self.text.len();
         self.text.push_str(piece);
         self.highlights.push((
@@ -541,7 +589,7 @@ impl Highlighted {
         ));
     }
 
-    fn build(self) -> StyledText {
+    pub(super) fn build(self) -> StyledText {
         StyledText::new(self.text).with_highlights(self.highlights)
     }
 }
@@ -580,7 +628,9 @@ fn icon(kind: MessageKind, theme: &Theme) -> AnyElement {
             icon(IconName::CircleX, theme.danger)
         }
         MessageKind::Log(Level::WARN) => icon(IconName::TriangleAlert, theme.warning),
-        MessageKind::Log(Level::INFO) | MessageKind::Clear => icon(IconName::Info, theme.info),
+        MessageKind::Log(Level::INFO) | MessageKind::Clear | MessageKind::Replay => {
+            icon(IconName::Info, theme.info)
+        }
         MessageKind::Log(Level::DEBUG) => icon(IconName::Ellipsis, theme.foreground),
         MessageKind::Log(_) => div()
             .size(px(3.))

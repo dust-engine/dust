@@ -269,3 +269,58 @@ fn console_fields() {
         .collect();
     assert_eq!(rows, ["Console was cleared", "after"]);
 }
+
+/// A script's message carries its values to explore, which dust_js hands to
+/// the layer while it logs the message.
+#[test]
+fn script_values() {
+    let messages = capture(|| {
+        let mut runtime = dust_js::Runtime::new();
+        let context = runtime.new_context();
+        runtime.attach_console();
+        runtime
+            .enter(&context, |cx| cx.eval("console.log('point', {x: 1})"))
+            .unwrap();
+    });
+    let [message] = &messages[..] else {
+        panic!("expected one message");
+    };
+    assert_eq!(message.text, "point {x: 1}");
+    let parts = message.values.as_deref().expect("the message's values");
+    let [Part::Text(text), Part::Value(value)] = &parts[..] else {
+        panic!("expected text and a value");
+    };
+    assert_eq!(text, "point ");
+    assert!(value.is_expandable());
+    // Not left for the next message.
+    assert!(dust_js::take_logged_parts().is_none());
+}
+
+/// A console attaching drops the scripts' rows, which its replay shows again,
+/// and keeps the others.
+#[test]
+fn replay_replaces_script_rows() {
+    let messages = capture(|| {
+        let mut runtime = dust_js::Runtime::new();
+        let context = runtime.new_context();
+        runtime.attach_console();
+        let log = |runtime: &mut dust_js::Runtime, source: &str| {
+            runtime.enter(&context, |cx| cx.eval(source)).unwrap();
+        };
+        log(&mut runtime, "console.log('first')");
+        tracing::info!("from Rust");
+        runtime.detach_console();
+        log(&mut runtime, "console.log('second')");
+        runtime.attach_console();
+    });
+    let mut transcript = Transcript::default();
+    for message in messages {
+        transcript.push(message);
+    }
+    let rows: Vec<_> = transcript
+        .rows
+        .iter()
+        .map(|row| &row.message.text[..])
+        .collect();
+    assert_eq!(rows, ["from Rust", "first", "second"]);
+}
