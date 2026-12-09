@@ -1,6 +1,6 @@
 //! Runtimes and their contexts, in which scripts run.
 
-use dust_v8::Runtime;
+use dust_v8::{Access, Runtime};
 
 /// The runtime reports V8's version.
 #[test]
@@ -130,11 +130,58 @@ fn enters_contexts() {
     runtime
         .enter(&context, |cx| {
             let answer = cx.number(42.0);
-            cx.set_global("answer", answer)
+            cx.set_global("answer", answer, Access::Writable)
         })
         .unwrap();
     assert_eq!(
         runtime.enter(&context, |cx| cx.eval("answer")).unwrap(),
         "42"
+    );
+}
+
+/// A read-only global stays as it is: scripts can't assign it, delete it,
+/// redefine it or hide it with declarations of their own, and Rust can't
+/// replace it.
+#[test]
+fn sets_read_only_globals() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let mut set = |value: f64, access: Access| {
+        runtime.enter(&context, |cx| {
+            let value = cx.number(value);
+            cx.set_global("answer", value, access)
+        })
+    };
+    set(42.0, Access::ReadOnly).unwrap();
+    for access in [Access::ReadOnly, Access::Writable] {
+        assert_eq!(
+            set(43.0, access).unwrap_err(),
+            "globalThis.answer can't be replaced"
+        );
+    }
+    let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source));
+    assert_eq!(eval("answer = 1; answer").unwrap(), "42");
+    assert_eq!(eval("delete answer").unwrap(), "false");
+    for source in [
+        "'use strict'; answer = 1",
+        "Object.defineProperty(globalThis, 'answer', { value: 1 })",
+    ] {
+        let thrown = eval(source).unwrap_err();
+        assert!(thrown.starts_with("TypeError: "), "{source}: {thrown}");
+    }
+    // V8 throws a redeclaration's `SyntaxError` for `function` too.
+    for source in [
+        "let answer = 1",
+        "const answer = 1",
+        "class answer {}",
+        "function answer() {}",
+    ] {
+        let thrown = eval(source).unwrap_err();
+        assert!(thrown.starts_with("SyntaxError: "), "{source}: {thrown}");
+    }
+    assert_eq!(eval("var answer = 1; answer").unwrap(), "42");
+    assert_eq!(
+        eval("Object.keys(globalThis).includes('answer')").unwrap(),
+        "false"
     );
 }

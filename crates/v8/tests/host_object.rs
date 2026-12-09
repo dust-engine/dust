@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, ThreadId};
 
-use dust_v8::{Class, Exception, HostInterceptor, Key, Runtime, Scope, Value};
+use dust_v8::{Access, Class, Exception, HostInterceptor, Key, Runtime, Scope, Value};
 
 /// A host object of a class of its own, named `name`, with no members but
 /// `T`'s interceptors.
@@ -196,7 +196,7 @@ fn gets_properties() {
     runtime
         .enter(&context, |cx| {
             let host = object(cx, "Answers", Answers);
-            cx.set_global("host", host)
+            cx.set_global("host", host, Access::Writable)
         })
         .unwrap();
     let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
@@ -222,7 +222,7 @@ fn sets_properties() {
     runtime
         .enter(&context, |cx| {
             let store = object(cx, "Store", store);
-            cx.set_global("store", store)
+            cx.set_global("store", store, Access::Writable)
         })
         .unwrap();
     let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
@@ -264,7 +264,7 @@ fn reads_names_of_any_length() {
     runtime
         .enter(&context, |cx| {
             let store = object(cx, "Store", store);
-            cx.set_global("store", store)
+            cx.set_global("store", store, Access::Writable)
         })
         .unwrap();
     let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
@@ -296,13 +296,13 @@ fn lists_keys() {
     runtime
         .enter(&context, |cx| {
             let host = object(cx, "Answers", Answers);
-            cx.set_global("host", host)
+            cx.set_global("host", host, Access::Writable)
         })
         .unwrap();
     runtime
         .enter(&context, |cx| {
             let store = object(cx, "Store", Store::default());
-            cx.set_global("store", store)
+            cx.set_global("store", store, Access::Writable)
         })
         .unwrap();
     let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
@@ -331,13 +331,13 @@ fn throws_to_scripts() {
     runtime
         .enter(&context, |cx| {
             let host = object(cx, "Answers", Answers);
-            cx.set_global("host", host)
+            cx.set_global("host", host, Access::Writable)
         })
         .unwrap();
     runtime
         .enter(&context, |cx| {
             let store = object(cx, "Store", Store::default());
-            cx.set_global("store", store)
+            cx.set_global("store", store, Access::Writable)
         })
         .unwrap();
     let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source));
@@ -369,7 +369,7 @@ fn drops_unreachable_objects() {
     runtime
         .enter(&context, |cx| {
             let maker = Maker::object(cx, &made, &dropped);
-            cx.set_global("maker", maker)
+            cx.set_global("maker", maker, Access::Writable)
         })
         .unwrap();
     runtime
@@ -405,7 +405,7 @@ fn keeps_reachable_objects() {
     runtime
         .enter(&context, |cx| {
             let maker = Maker::object(cx, &made, &dropped);
-            cx.set_global("maker", maker)
+            cx.set_global("maker", maker, Access::Writable)
         })
         .unwrap();
     runtime
@@ -434,7 +434,7 @@ fn sets_globals_per_context() {
     runtime
         .enter(&console, |cx| {
             let host = object(cx, "Answers", Answers);
-            cx.set_global("host", host)
+            cx.set_global("host", host, Access::Writable)
         })
         .unwrap();
     assert_eq!(
@@ -461,7 +461,7 @@ fn sets_globals_per_context() {
         runtime
             .enter(&plugin, |cx| {
                 let host = object(cx, "Answers", Answers);
-                cx.set_global("host", host)
+                cx.set_global("host", host, Access::Writable)
             })
             .unwrap_err(),
         "globalThis.host can't be replaced"
@@ -470,7 +470,7 @@ fn sets_globals_per_context() {
     runtime
         .enter(&console, |cx| {
             let host = object(cx, "Answers", Answers);
-            cx.set_global("host", host)
+            cx.set_global("host", host, Access::Writable)
         })
         .unwrap();
     assert_eq!(
@@ -492,7 +492,7 @@ fn drops_objects_with_the_runtime() {
     runtime
         .enter(&context, |cx| {
             let maker = Maker::object(cx, &made, &dropped);
-            cx.set_global("maker", maker)
+            cx.set_global("maker", maker, Access::Writable)
         })
         .unwrap();
     runtime
@@ -567,7 +567,7 @@ fn drops_freed_objects_in_full_collections() {
                 spawned: cx.class::<Spawned>("Spawned", |_| {}),
             };
             let spawner = object(cx, "Spawner", spawner);
-            cx.set_global("spawner", spawner)
+            cx.set_global("spawner", spawner, Access::Writable)
         })
         .unwrap();
     runtime
@@ -603,17 +603,17 @@ fn recognizes_host_objects() {
     runtime
         .enter(&context, |cx| {
             let host = object(cx, "Answers", Answers);
-            cx.set_global("host", host)?;
+            cx.set_global("host", host, Access::Writable)?;
             let store = object(cx, "Store", Store::default());
-            cx.set_global("store", store)?;
+            cx.set_global("store", store, Access::Writable)?;
             let maker = Maker::object(cx, &Rc::default(), &Rc::default());
-            cx.set_global("maker", maker)?;
+            cx.set_global("maker", maker, Access::Writable)?;
             let tag = cx.class::<Tag>("Tag", |_| {});
             let tag = cx.instance(&tag, Tag(7));
-            cx.set_global("tag", tag)?;
+            cx.set_global("tag", tag, Access::Writable)?;
             let wide = cx.class::<Wide>("Wide", |_| {});
             let wide = cx.instance(&wide, Wide(u128::MAX - 1));
-            cx.set_global("wide", wide)?;
+            cx.set_global("wide", wide, Access::Writable)?;
             let which = cx.function(|cx, mut args| {
                 let value = args.next().unwrap_or_else(|| cx.undefined());
                 let kind = if value.as_host::<Answers>(cx).is_some() {
@@ -631,7 +631,7 @@ fn recognizes_host_objects() {
                 };
                 cx.string(&kind)
             });
-            cx.set_global("which", which)
+            cx.set_global("which", which, Access::Writable)
         })
         .unwrap();
     let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
@@ -657,7 +657,7 @@ fn names_classes() {
         .enter(&context, |cx| {
             let tag = cx.class::<Tag>("Tag", |_| {});
             let tag = cx.instance(&tag, Tag(1));
-            cx.set_global("tag", tag)
+            cx.set_global("tag", tag, Access::Writable)
         })
         .unwrap();
     let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source));

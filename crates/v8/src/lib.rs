@@ -109,6 +109,21 @@ impl Default for Runtime {
     }
 }
 
+/// Whether scripts can assign a global that Rust puts on a context
+/// ([`Scope::set_global`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Scripts can assign it, as they can JavaScript's own globals.
+    Writable,
+    /// It stays as it is, as JavaScript's `undefined` does. Scripts can't
+    /// assign it: an assignment does nothing, or throws a `TypeError` in
+    /// strict mode code. Nor can they delete it, redefine it
+    /// (`Object.defineProperty`), or declare another of its name with `let`,
+    /// `const`, `class` or `function`, which would hide it from the scripts
+    /// after them. Nor can Rust replace it.
+    ReadOnly,
+}
+
 /// A JavaScript value, for as long as the [`Scope`] it came from.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -273,6 +288,16 @@ impl<'s, 'i> Scope<'s, 'i> {
         Value(v8::Number::new(&self.0, value).into())
     }
 
+    /// A BigInt, for an integer a number can't hold exactly, past 2^53.
+    pub fn bigint_i64(&mut self, value: i64) -> Value<'s> {
+        Value(v8::BigInt::new_from_i64(&self.0, value).into())
+    }
+
+    /// A BigInt, for an integer a number can't hold exactly, past 2^53.
+    pub fn bigint_u64(&mut self, value: u64) -> Value<'s> {
+        Value(v8::BigInt::new_from_u64(&self.0, value).into())
+    }
+
     /// Throws a `RangeError` if `value` is too long for a JavaScript string.
     pub fn string(&mut self, value: &str) -> Result<Value<'s>, Exception<'s>> {
         match v8::String::new(&self.0, value) {
@@ -343,22 +368,38 @@ impl<'s, 'i> Scope<'s, 'i> {
     }
 
     /// Puts `value` on the context's globals as `name`, as JavaScript's own
-    /// globals are: writable, and left out of `Object.keys(globalThis)`. It
-    /// replaces what's there, unless a script has made that impossible, such
-    /// as by declaring `name` with `var`, and then returns what went wrong.
+    /// globals are, left out of `Object.keys(globalThis)`; and writable or
+    /// read-only, as `access` says. It replaces what's there, unless that's
+    /// impossible, as it is for a read-only global, or one a script declared
+    /// with `var`, and then returns what went wrong.
     ///
     /// Panics if `name` is too long for a JavaScript string.
-    pub fn set_global(&mut self, name: &str, value: Value<'s>) -> Result<(), String> {
+    pub fn set_global(
+        &mut self,
+        name: &str,
+        value: Value<'s>,
+        access: Access,
+    ) -> Result<(), String> {
         let scope = &self.0;
         let key =
             v8::String::new(scope, name).expect("the name is too long for a JavaScript string");
+        let attributes = match access {
+            Access::Writable => v8::PropertyAttribute::DONT_ENUM,
+            // Not configurable either, as a global a script declares with
+            // `let` would hide a configurable one.
+            Access::ReadOnly => {
+                v8::PropertyAttribute::DONT_ENUM
+                    | v8::PropertyAttribute::READ_ONLY
+                    | v8::PropertyAttribute::DONT_DELETE
+            }
+        };
         // The global object isn't a proxy, so defining a property of it runs no
         // script, and V8 defines it without throwing (`kDontThrow`): it returns
         // `false` if it can't.
         let defined = scope
             .get_current_context()
             .global(scope)
-            .define_own_property(scope, key.into(), value.0, v8::PropertyAttribute::DONT_ENUM)
+            .define_own_property(scope, key.into(), value.0, attributes)
             .unwrap();
         if defined {
             Ok(())

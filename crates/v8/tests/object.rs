@@ -1,6 +1,6 @@
 //! Rust reading the objects and arrays scripts pass it.
 
-use dust_v8::{Arguments, Context, Exception, HostInterceptor, Key, Runtime, Scope, Value};
+use dust_v8::{Access, Arguments, Context, Exception, HostInterceptor, Key, Runtime, Scope, Value};
 
 /// `value`, as Rust reads it: arrays and objects field by field.
 fn describe<'s>(cx: &mut Scope<'s, '_>, value: Value<'s>) -> Result<String, Exception<'s>> {
@@ -72,7 +72,7 @@ fn runtime() -> (Runtime, Context) {
                 let text = describe(cx, value)?;
                 cx.string(&text)
             });
-            cx.set_global("describe", describe)?;
+            cx.set_global("describe", describe, Access::Writable)?;
             let get = cx.function(|cx, mut args| {
                 let object = argument(cx, &mut args)
                     .as_object()
@@ -82,7 +82,7 @@ fn runtime() -> (Runtime, Context) {
                     .ok_or_else(|| cx.type_error("not a key"))?;
                 object.get(cx, &key)
             });
-            cx.set_global("get", get)?;
+            cx.set_global("get", get, Access::Writable)?;
             let at = cx.function(|cx, mut args| {
                 let array = argument(cx, &mut args)
                     .as_array()
@@ -92,7 +92,7 @@ fn runtime() -> (Runtime, Context) {
                     .ok_or_else(|| cx.type_error("not an index"))?;
                 array.get(cx, index as u32)
             });
-            cx.set_global("at", at)?;
+            cx.set_global("at", at, Access::Writable)?;
             // Reads `a`, and ignores what reading it throws.
             let get_or = cx.function(|cx, mut args| {
                 let object = argument(cx, &mut args)
@@ -103,7 +103,7 @@ fn runtime() -> (Runtime, Context) {
                     Err(_) => cx.string("fallback"),
                 }
             });
-            cx.set_global("getOr", get_or)?;
+            cx.set_global("getOr", get_or, Access::Writable)?;
             let kind = cx.function(|cx, mut args| {
                 let value = argument(cx, &mut args);
                 let kind = if value.as_array().is_some() {
@@ -115,10 +115,10 @@ fn runtime() -> (Runtime, Context) {
                 };
                 cx.string(kind)
             });
-            cx.set_global("kind", kind)?;
+            cx.set_global("kind", kind, Access::Writable)?;
             let class = cx.class_with_interceptors::<Answers>("Answers", |_| {});
             let host = cx.instance(&class, Answers);
-            cx.set_global("host", host)
+            cx.set_global("host", host, Access::Writable)
         })
         .unwrap();
     (runtime, context)
@@ -235,10 +235,29 @@ fn makes_arrays() {
         };
         let values = [cx.number(1.0), two];
         let array = cx.array(&values);
-        cx.set_global("array", array).unwrap();
+        cx.set_global("array", array, Access::Writable).unwrap();
     });
     assert_eq!(
         runtime.enter(&context, |cx| cx.eval("JSON.stringify(array)")),
         Ok(r#"[1,"two"]"#.to_owned())
+    );
+}
+
+/// Rust makes BigInts of 64-bit integers, which a number can't hold exactly
+/// past 2^53.
+#[test]
+fn makes_bigints() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let typed = runtime.enter(&context, |cx| {
+        let min = cx.bigint_i64(i64::MIN);
+        cx.set_global("min", min, Access::Writable)?;
+        let max = cx.bigint_u64(u64::MAX);
+        cx.set_global("max", max, Access::Writable)?;
+        cx.eval("typeof min + ' ' + min + ' ' + max")
+    });
+    assert_eq!(
+        typed.unwrap(),
+        "bigint -9223372036854775808 18446744073709551615"
     );
 }

@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use dust_v8::{
-    Class, Context, Error, Exception, HostInterceptor, Key, Members, Runtime, Scope, Value,
+    Access, Class, Context, Error, Exception, HostInterceptor, Key, Members, Runtime, Scope, Value,
 };
 
 /// A point, whose members take and return primitives, but for its name.
@@ -83,7 +83,7 @@ fn runtime() -> (Runtime, Context) {
         .enter(&context, |cx| {
             let class = Rc::new(cx.class("Point", Point::members));
             let point = cx.instance(&class, Point::new(3.0, 4.0, "p", class.clone()));
-            cx.set_global("p", point)
+            cx.set_global("p", point, Access::Writable)
         })
         .unwrap();
     (runtime, context)
@@ -288,6 +288,10 @@ fn lists_accessors() {
         "true"
     );
     assert_eq!(eval(rt, &context, "p").unwrap(), "#<Point>");
+    assert_eq!(
+        eval(rt, &context, "Object.prototype.toString.call(p)").unwrap(),
+        "[object Point]"
+    );
 }
 
 /// Counts its drops.
@@ -340,7 +344,7 @@ fn makes_classes_at_runtime() {
             members.method("guarded", move |_: &Record| guard.0.get() as f64);
         });
         let vector = cx.instance(&class, Record(vec![1.0, 2.0, 3.0]));
-        cx.set_global("v", vector).unwrap();
+        cx.set_global("v", vector, Access::Writable).unwrap();
         class
     });
     let rt = &mut runtime;
@@ -395,7 +399,7 @@ fn mixes_members_and_named_properties() {
                 members.getter("declared", |_: &Mixed| 1.0);
             });
             let mixed = cx.instance(&class, Mixed);
-            cx.set_global("m", mixed)
+            cx.set_global("m", mixed, Access::Writable)
         })
         .unwrap();
     let rt = &mut runtime;

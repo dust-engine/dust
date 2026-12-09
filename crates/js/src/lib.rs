@@ -1,7 +1,8 @@
 //! The game's JavaScript in Bevy, on top of [`dust_v8`], which doesn't know
 //! Bevy.
 //!
-//! [`JsPlugin`] puts a [`Runtime`] in the world as a NonSend resource. V8 runs
+//! [`JsPlugin`] puts a [`Runtime`] in the world as a NonSend resource: a
+//! [`dust_v8::Runtime`], with what this crate makes in it. V8 runs
 //! a runtime only on the thread that made it, so systems access it with
 //! `NonSend<Runtime>` or `NonSendMut<Runtime>`, which Bevy runs on the thread
 //! that runs the app. That is the thread that builds its plugins, and so makes
@@ -12,15 +13,72 @@
 //! It also makes the console's context. [`eval_console_command`] runs a
 //! script there with a mutable borrow of the world, scoped to that call
 //! ([`Scoped`]), as `globalThis.world`.
+//!
+//! Scripts see Rust's values through reflection: any value Bevy reflects,
+//! such as an entity, has a class of its type, made at runtime (`reflect`).
 
+mod reflect;
 mod world;
 
 use std::cell::Cell;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use bevy::prelude::*;
-use dust_v8::Class;
-pub use dust_v8::{Context, Runtime};
+pub use dust_v8::Context;
+use dust_v8::{Access, Scope};
+
+/// The game's JavaScript runtime: a [`dust_v8::Runtime`], with what this crate
+/// makes in it, which works only in it: the classes of reflected values
+/// (`reflect`), each made the first time a script sees a value of its type.
+/// [`JsPlugin`] puts one in the world, as a NonSend resource.
+pub struct Runtime {
+    runtime: dust_v8::Runtime,
+    /// The classes of reflected values, made in `runtime`.
+    classes: Rc<reflect::Classes>,
+}
+
+impl Runtime {
+    pub fn new() -> Runtime {
+        Runtime {
+            runtime: dust_v8::Runtime::new(),
+            classes: Rc::default(),
+        }
+    }
+
+    /// Makes a context, as [`dust_v8::Runtime::new_context`] does.
+    pub fn new_context(&mut self) -> Context {
+        self.runtime.new_context()
+    }
+
+    /// Runs `f` in `context`, as [`dust_v8::Runtime::enter`] does.
+    ///
+    /// Panics if another runtime, or one that's been dropped, made `context`.
+    pub fn enter<F, R>(&mut self, context: &Context, f: F) -> R
+    where
+        F: for<'s> FnOnce(&mut Scope<'s, '_>) -> R,
+    {
+        self.runtime.enter(context, f)
+    }
+
+    /// Runs the tasks V8 has queued for the runtime's thread, as
+    /// [`dust_v8::Runtime::run_tasks`] does.
+    pub fn run_tasks(&mut self) {
+        self.runtime.run_tasks();
+    }
+
+    /// Has the garbage collector free all it can, now, as
+    /// [`dust_v8::Runtime::collect_garbage`] does.
+    pub fn collect_garbage(&mut self) {
+        self.runtime.collect_garbage();
+    }
+}
+
+impl Default for Runtime {
+    fn default() -> Runtime {
+        Runtime::new()
+    }
+}
 
 /// Puts a [`Runtime`] in the world, as a NonSend resource, with the console's
 /// context, and runs its queued tasks every frame.
@@ -29,27 +87,44 @@ pub struct JsPlugin;
 impl Plugin for JsPlugin {
     fn build(&self, app: &mut App) {
         let mut runtime = Runtime::new();
-        let context = runtime.new_context();
-        let world = runtime.enter(&context, |cx| {
-            cx.class_with_interceptors::<world::World>("World", |_| {})
-        });
-        let console = Console { context, world };
+        let console = Console::new(&mut runtime);
         app.insert_non_send(runtime)
             .insert_non_send(console)
             .add_systems(Last, |mut runtime: NonSendMut<Runtime>| runtime.run_tasks());
     }
 }
 
-/// The console's context, a NonSend resource, and the class of its `world`s.
+/// The console's context, a NonSend resource, with its `world`.
 struct Console {
     context: Context,
-    world: Class,
+    /// The world, for the console's `world`, while a line runs.
+    world: Rc<Scoped<World>>,
+}
+impl Console {
+    pub fn new(runtime: &mut Runtime) -> Self {
+        let context = runtime.new_context();
+        let scoped = Rc::new(Scoped::default());
+        let object = world::World::new(scoped.clone(), runtime.classes.clone());
+        runtime
+            .enter(&context, |cx| {
+                // The object works without its class once made.
+                let class = cx.class("World", world::World::members);
+                let object = cx.instance(&class, object);
+                cx.set_global("world", object, Access::ReadOnly)
+            })
+            .expect("a new context has no `world`");
+        Console {
+            context,
+            world: scoped,
+        }
+    }
 }
 
 /// Runs `source` in the console's context, as
 /// [`Scope::eval`](dust_v8::Scope::eval) does, with `world` available to its
-/// scripts as `globalThis.world` for the duration of this call: a new `world`
-/// object each call, which can't access the world once the call returns. The
+/// scripts, through `globalThis.world`, for the duration of this call. The
+/// console has one `world` object, a read-only global, which scripts can't
+/// replace or hide, and which can access the world only during a call. The
 /// runtime and the console are removed from the world during the call, and
 /// inserted again after.
 ///
@@ -58,14 +133,8 @@ struct Console {
 pub fn eval_console_command(world: &mut World, source: &str) -> Result<String, String> {
     let mut runtime = world.remove_non_send::<Runtime>().unwrap();
     let console = world.remove_non_send::<Console>().unwrap();
-    let result = runtime.enter(&console.context, |cx| {
-        let object = cx.instance(&console.world, world::World(Scoped::default()));
-        cx.set_global("world", object)?;
-        let scoped = &object
-            .as_host::<world::World>(cx)
-            .expect("`object` is a `World`")
-            .0;
-        scoped.set(world, || cx.eval(source))
+    let result = console.world.set(world, || {
+        runtime.enter(&console.context, |cx| cx.eval(source))
     });
     world.insert_non_send(console);
     world.insert_non_send(runtime);
@@ -162,13 +231,105 @@ mod tests {
         world.spawn_empty();
         assert_eq!(count(world) - before, 2.0);
         assert_eq!(eval_console_command(world, "world").unwrap(), "#<World>");
+        // Read-only: assigning it does nothing, or throws in strict code.
         assert_eq!(
-            eval_console_command(world, "JSON.stringify(Object.keys(world))").unwrap(),
-            r#"["entityCount"]"#
+            eval_console_command(world, "world = 1; typeof world").unwrap(),
+            "object"
+        );
+        let thrown = eval_console_command(world, "'use strict'; world = 1").unwrap_err();
+        assert!(thrown.starts_with("TypeError: "), "{thrown}");
+        // Nor can a declaration hide it from the lines after.
+        let thrown = eval_console_command(world, "let world = 1").unwrap_err();
+        assert!(thrown.starts_with("SyntaxError: "), "{thrown}");
+        assert_eq!(
+            eval_console_command(world, "typeof world").unwrap(),
+            "object"
+        );
+        assert_eq!(
+            eval_console_command(world, "Object.keys(Object.getPrototypeOf(world)).join()")
+                .unwrap(),
+            "entityCount"
         );
         // The runtime and the console are back in the world.
         assert!(world.get_non_send::<Runtime>().is_some());
         assert!(world.get_non_send::<Console>().is_some());
+    }
+
+    /// Scripts spawn and despawn entities, which are reflected values of the
+    /// class `Entity`, and can keep them across calls.
+    #[test]
+    fn scripts_handle_entities() {
+        let mut app = App::new();
+        app.add_plugins(JsPlugin);
+        let world = app.world_mut();
+        eval_console_command(world, "var e = world.spawn()").unwrap();
+        assert_eq!(eval_console_command(world, "e").unwrap(), "[object Entity]");
+        let spawned = eval_console_command(world, "String(e)").unwrap();
+        let found = world
+            .query::<Entity>()
+            .iter(world)
+            .any(|entity| entity.to_string() == spawned);
+        assert!(found, "{spawned} isn't in the world");
+        assert_eq!(
+            eval_console_command(world, "world.contains(e)").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            eval_console_command(
+                world,
+                "[world.despawn(e), world.despawn(e), world.contains(e)].join()"
+            )
+            .unwrap(),
+            "true,false,false"
+        );
+        assert!(
+            !world
+                .query::<Entity>()
+                .iter(world)
+                .any(|entity| entity.to_string() == spawned)
+        );
+        for source in [
+            "world.despawn({})",
+            "world.contains()",
+            "world.despawn(world)",
+        ] {
+            assert_eq!(
+                eval_console_command(world, source).unwrap_err(),
+                "TypeError: not an Entity",
+                "{source}"
+            );
+        }
+    }
+
+    /// The runtime keeps the classes of reflected values: the entities of
+    /// later calls are of the same class.
+    #[test]
+    fn keeps_classes_across_calls() {
+        let mut app = App::new();
+        app.add_plugins(JsPlugin);
+        let world = app.world_mut();
+        eval_console_command(world, "var kept = world.spawn()").unwrap();
+        assert_eq!(
+            eval_console_command(
+                world,
+                "Object.getPrototypeOf(kept) === Object.getPrototypeOf(world.spawn())"
+            )
+            .unwrap(),
+            "true"
+        );
+    }
+
+    /// `entityCount` is a typed getter, which reads the same once V8 has
+    /// optimized the code that calls it.
+    #[test]
+    fn counts_entities_from_optimized_code() {
+        let mut app = App::new();
+        app.add_plugins(JsPlugin);
+        let world = app.world_mut();
+        let count = world.entity_count();
+        let hot = "(function () { let count; for (let i = 0; i < 100000; i++) \
+                   count = world.entityCount; return count; })()";
+        assert_eq!(eval_console_command(world, hot).unwrap(), count.to_string());
     }
 
     /// Other contexts have no `world`.
@@ -188,21 +349,19 @@ mod tests {
         );
     }
 
-    /// A `world` a script kept can't access the world once its call returns,
-    /// in later calls too, which have their own; nor can the last call's,
-    /// between calls.
+    /// The console has one `world`, which can access the world during each
+    /// call, and only then.
     #[test]
-    fn worlds_last_one_call() {
+    fn world_is_available_only_during_calls() {
         let mut app = App::new();
         app.add_plugins(JsPlugin);
         let world = app.world_mut();
         eval_console_command(world, "var kept = world").unwrap();
-        let unavailable = "TypeError: the world isn't available here";
         assert_eq!(
-            eval_console_command(world, "kept.entityCount").unwrap_err(),
-            unavailable
+            eval_console_command(world, "kept === world && typeof kept.entityCount").unwrap(),
+            "number"
         );
-        assert!(eval_console_command(world, "world.entityCount").is_ok());
+        let unavailable = "TypeError: the world isn't available here";
         let mut runtime = world.remove_non_send::<Runtime>().unwrap();
         let console = world.remove_non_send::<Console>().unwrap();
         assert_eq!(

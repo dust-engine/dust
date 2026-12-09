@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use dust_v8::{Exception, HostInterceptor, Key, Runtime, Scope, Value};
+use dust_v8::{Access, Exception, HostInterceptor, Key, Runtime, Scope, Value};
 
 /// Counts its drops: a closure that holds one counts the closure's.
 struct Guard(Rc<Cell<usize>>);
@@ -76,7 +76,7 @@ fn calls_with_arguments() {
     runtime
         .enter(&context, |cx| {
             let fns = functions(cx, Functions::default());
-            cx.set_global("fns", fns)
+            cx.set_global("fns", fns, Access::Writable)
         })
         .unwrap();
     let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source)).unwrap();
@@ -105,7 +105,7 @@ fn throws_to_scripts() {
     runtime
         .enter(&context, |cx| {
             let fns = functions(cx, Functions::default());
-            cx.set_global("fns", fns)
+            cx.set_global("fns", fns, Access::Writable)
         })
         .unwrap();
     let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source));
@@ -136,7 +136,7 @@ fn keeps_state() {
     runtime
         .enter(&context, |cx| {
             let fns = self::functions(cx, functions);
-            cx.set_global("fns", fns)
+            cx.set_global("fns", fns, Access::Writable)
         })
         .unwrap();
     runtime
@@ -158,7 +158,7 @@ fn drops_closures() {
     runtime
         .enter(&context, |cx| {
             let fns = self::functions(cx, functions);
-            cx.set_global("fns", fns)
+            cx.set_global("fns", fns, Access::Writable)
         })
         .unwrap();
     runtime
@@ -187,18 +187,18 @@ fn sets_global_functions() {
                 counted.set(counted.get() + 1);
                 Ok(cx.undefined())
             });
-            cx.set_global("tick", tick)?;
+            cx.set_global("tick", tick, Access::Writable)?;
             let define = cx.function(|cx, mut args| {
                 let name = args
                     .next()
                     .and_then(|name| name.as_string(cx))
                     .ok_or_else(|| cx.type_error("not a name"))?;
                 let value = args.next().unwrap_or_else(|| cx.undefined());
-                cx.set_global(&name, value)
+                cx.set_global(&name, value, Access::Writable)
                     .map_err(|error| cx.error(&error))?;
                 Ok(cx.undefined())
             });
-            cx.set_global("define", define)
+            cx.set_global("define", define, Access::Writable)
         })
         .unwrap();
     let mut eval = |source| runtime.enter(&context, |cx| cx.eval(source));

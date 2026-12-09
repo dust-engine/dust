@@ -1010,15 +1010,25 @@ impl<'s> Scope<'s, '_> {
 
     /// A class's template, named `name`, with `members`: its accessors, with
     /// one function each for getting and setting, and its methods, on its
-    /// prototype template.
+    /// prototype template; and its name as its prototype's
+    /// `Symbol.toStringTag`.
     fn template(&mut self, name: &str, members: MemberList) -> v8::Local<'s, v8::FunctionTemplate> {
         let scope = &mut self.0;
         let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
-        class.set_class_name(v8::String::new(scope, name).unwrap());
+        let name = v8::String::new(scope, name).unwrap();
+        class.set_class_name(name);
         // Has V8 check, for each call to a member, that the receiver is an object
         // of the class, which the callbacks rely on.
         let signature = v8::Signature::new(scope, class);
         let prototype = class.prototype_template(scope);
+        // `Object.prototype.toString` names the class, as for the web's
+        // classes: `[object Point]`. So does V8's description of an object
+        // whose class has a `toString` of its own, which it doesn't call.
+        prototype.set_with_attr(
+            v8::Symbol::get_to_string_tag(scope).into(),
+            name.into(),
+            v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM,
+        );
         let mut accessors: Vec<(String, [Option<v8::Local<v8::FunctionTemplate>>; 2])> = Vec::new();
         for member in members.members {
             let mut builder = v8::FunctionTemplate::builder_raw(member.call)

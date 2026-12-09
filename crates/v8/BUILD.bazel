@@ -67,3 +67,12 @@ rust_test(
     edition = "2024",
     deps = [":dust_v8"],
 )
+
+# libtest's benchmarks: `bazel run -c opt //crates/v8:members_bench -- --bench`.
+# `bazel test` runs each once, as a test.
+rust_test(
+    name = "members_bench",
+    srcs = ["benches/members.rs"],
+    edition = "2024",
+    deps = [":dust_v8"],
+)

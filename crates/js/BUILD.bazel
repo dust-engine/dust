@@ -27,3 +27,13 @@ rust_test(
     aliases = aliases(normal_dev = True),
     deps = all_crate_deps(normal_dev = True),
 )
+
+# libtest's benchmarks: `bazel run -c opt //crates/js:world_bench -- --bench`.
+# `bazel test` runs each once, as a test.
+rust_test(
+    name = "world_bench",
+    srcs = ["benches/world.rs"],
+    edition = "2024",
+    aliases = aliases(),
+    deps = all_crate_deps(normal = True) + [":dust_js", "//crates/v8:dust_v8"],
+)
