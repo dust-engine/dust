@@ -9,6 +9,11 @@
 //! An [`Entity`] becomes a BigInt too, of its bits ([`Entity::to_bits`]), so
 //! that two of one entity are `===`.
 //!
+//! An enum whose variants have no fields becomes the name of its variant, a
+//! string (`'Off'`), and an `Option` becomes `null` for `None`, or else what
+//! its value becomes. Any other enum is an object, as below, whose `variant`
+//! is the name of its variant.
+//!
 //! Any other value becomes a host object of a class of its type, named for it
 //! (`Transform`), and made at runtime from its [`TypeInfo`] the first time an
 //! object of the type is made ([`Classes`]): a [`Reflected`], which holds a
@@ -35,7 +40,7 @@
 //! mark its resource or component changed. The constructor of a live value's
 //! class is what scripts see as a component's class ([`Classes::component`]).
 //! Only a struct's fields are accessors yet, not those of tuples, tuple
-//! structs and enums, nor the items of lists, arrays, maps and sets.
+//! structs and enums' variants, nor the items of lists, arrays, maps and sets.
 
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -45,10 +50,12 @@ use std::rc::Rc;
 use bevy::ecs::component::ComponentId;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::world::World;
+use bevy::reflect::enums::{DynamicEnum, DynamicVariant, EnumInfo, VariantInfo};
 use bevy::reflect::structs::StructInfo;
+use bevy::reflect::tuple::DynamicTuple;
 use bevy::reflect::{PartialReflect, Reflect, ReflectMut, ReflectRef, TypeInfo};
 use bevy::utils::TypeIdHashMap;
-use dust_v8::{Class, Error, Exception, Members, Scope, Value};
+use dust_v8::{BigInt, Class, Error, Exception, Members, Scope, Value};
 
 use crate::Scoped;
 
@@ -193,17 +200,14 @@ impl Source for Live {
             let root = unsafe { &*(self.root.cast)(ptr.as_ptr().cast_mut().cast()) };
             let mut value = root.as_partial_reflect();
             for &index in &self.path {
-                value = struct_field(value, index.into()).ok_or(MISSING_FIELD)?;
+                value = path_field(value, index.into()).ok_or(MISSING_FIELD)?;
             }
             Ok(f(value))
         })?
     }
 
     /// A typed setter for a field of a boolean, a number or an entity. Any
-    /// other field's setter converts the value assigned: a string to a
-    /// `String`, `Cow<str>` or `char`, and a reflected value of the field's
-    /// type, a copy or a live one, to itself; and throws a `TypeError` for any
-    /// other value.
+    /// other field's setter converts the value assigned ([`from_js`]).
     fn setters(members: &mut Members<Live>, info: &'static StructInfo) {
         for (index, field) in info.iter().enumerate() {
             let (name, ty) = (field.name(), field.type_id());
@@ -240,58 +244,14 @@ impl Source for Live {
                 isize => f64: |value| number_to_integer(value),
                 usize => f64: |value| number_to_integer(value),
             }
+            let info = field.type_info();
             members.js_setter(name, move |this: &Live, cx, value| {
-                /// Applies `$value`, of the field's type, to the field.
-                macro_rules! apply {
-                    ($value:expr) => {
-                        match with_field_mut(this, index, |field| field.try_apply($value)) {
-                            Ok(Ok(())) => Ok(()),
-                            Ok(Err(error)) => Err(cx.type_error(&error.to_string())),
-                            Err(error) => Err(error.to_exception(cx)),
-                        }
-                    };
+                let value = from_js(cx, value, ty, info)?;
+                match with_field_mut(this, index, |field| field.try_apply(&*value)) {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(cx.type_error(&error.to_string())),
+                    Err(error) => Err(error.to_exception(cx)),
                 }
-                /// Converts `value` to a `$type` with `$convert`, and applies
-                /// it, if the field is a `$type`.
-                macro_rules! convert {
-                    ($($type:ty => $convert:expr),* $(,)?) => {$(
-                        if ty == TypeId::of::<$type>() {
-                            let converted: $type = $convert;
-                            return apply!(&converted);
-                        }
-                    )*};
-                }
-                convert! {
-                    String => string(cx, value)?,
-                    Cow<'static, str> => Cow::Owned(string(cx, value)?),
-                    char => {
-                        let string = string(cx, value)?;
-                        let mut chars = string.chars();
-                        match (chars.next(), chars.next()) {
-                            (Some(char), None) => char,
-                            _ => return Err(cx.type_error("not a string of one character")),
-                        }
-                    },
-                }
-                let copied;
-                let value: &dyn PartialReflect = if let Some(value) = value.as_host::<Reflected>(cx)
-                {
-                    &*value.0
-                } else if let Some(value) = value.as_host::<Live>(cx) {
-                    // Copied first, as applying it while reading it would
-                    // borrow the world twice.
-                    copied = value
-                        .with(copy)
-                        .map_err(|error| error.to_exception(cx))?
-                        .map_err(|message| cx.type_error(&message))?;
-                    &*copied
-                } else {
-                    return Err(cx.type_error("not a value of the field's type"));
-                };
-                if value.get_represented_type_info().map(TypeInfo::type_id) != Some(ty) {
-                    return Err(cx.type_error("not a value of the field's type"));
-                }
-                apply!(value)
             });
         }
     }
@@ -329,7 +289,8 @@ impl Source for Live {
     }
 
     /// The field as JavaScript's own value if it's a primitive ([`primitive`]),
-    /// or else a live value of the field, at the end of this one's path.
+    /// a fieldless enum or an `Option` of one ([`enum_to_js`]), or else a live
+    /// value of it, at the end of this one's path.
     fn field_to_js<'s>(
         &self,
         cx: &mut Scope<'s, '_>,
@@ -337,15 +298,38 @@ impl Source for Live {
         index: usize,
         field: &dyn PartialReflect,
     ) -> Result<Value<'s>, Exception<'s>> {
-        let ty = match primitive(cx, field) {
-            Ok(value) => return value,
-            Err(ty) => ty,
+        // `Some`s the field is in, which the path steps into.
+        let mut somes = 0;
+        let mut value = field;
+        let class = loop {
+            let ty = match primitive(cx, value) {
+                Ok(value) => return value,
+                Err(ty) => ty,
+            };
+            // Enums that aren't objects have no class, so a type that has one
+            // isn't one of them.
+            if let Some(class) = classes.made::<Live>(ty) {
+                break class;
+            }
+            match enum_to_js(cx, value) {
+                Some(EnumValue::Js(value)) => return value,
+                Some(EnumValue::Some(some)) => {
+                    somes += 1;
+                    value = some;
+                }
+                None => break classes.get::<Live>(cx, ty, || value.get_represented_type_info())?,
+            }
         };
-        let class = classes.get::<Live>(cx, ty, || field.get_represented_type_info())?;
         let Ok(index) = u16::try_from(index) else {
             return Err(cx.range_error("the struct has too many fields"));
         };
-        let path = self.path.iter().copied().chain([index]).collect();
+        let path = self
+            .path
+            .iter()
+            .copied()
+            .chain([index])
+            .chain(std::iter::repeat_n(0, somes))
+            .collect();
         let live = Live {
             world: self.world.clone(),
             root: self.root,
@@ -386,6 +370,9 @@ impl SourceMut for Live {
                     ReflectMut::Struct(value) => {
                         value.field_at_mut(index.into()).ok_or(MISSING_FIELD)?
                     }
+                    ReflectMut::Enum(value) => {
+                        value.field_at_mut(index.into()).ok_or(MISSING_FIELD)?
+                    }
                     _ => return Err(MISSING_FIELD),
                 };
             }
@@ -406,6 +393,12 @@ pub(crate) struct Classes {
 }
 
 impl Classes {
+    /// The class of the type `ty`'s host objects that hold `S`, if it's been
+    /// made.
+    fn made<S: Source>(&self, ty: TypeId) -> Option<Rc<Class>> {
+        S::classes(self).borrow().get(&ty).cloned()
+    }
+
     /// The class of the type `ty`'s host objects that hold `S`, made the first
     /// time, from the type's `info`.
     fn get<'s, S: Source>(
@@ -414,8 +407,8 @@ impl Classes {
         ty: TypeId,
         info: impl FnOnce() -> Option<&'static TypeInfo>,
     ) -> Result<Rc<Class>, Exception<'s>> {
-        if let Some(class) = S::classes(self).borrow().get(&ty) {
-            return Ok(class.clone());
+        if let Some(class) = self.made::<S>(ty) {
+            return Ok(class);
         }
         let Some(info) = info() else {
             return Err(cx.type_error("no type information available"));
@@ -485,11 +478,21 @@ impl Classes {
             });
             S::equals(members);
             S::class_data(members, info);
-            if let TypeInfo::Struct(info) = info {
-                for (index, field) in info.iter().enumerate() {
-                    self.field(members, field.name(), field.type_id(), index);
+            match info {
+                TypeInfo::Struct(info) => {
+                    for (index, field) in info.iter().enumerate() {
+                        self.field(members, field.name(), field.type_id(), index);
+                    }
+                    S::setters(members, info);
                 }
-                S::setters(members, info);
+                TypeInfo::Enum(_) => members.js_getter("variant", |this: &S, cx| {
+                    let variant = this.with(|value| match value.reflect_ref() {
+                        ReflectRef::Enum(value) => cx.string(value.variant_name()),
+                        _ => Err(cx.type_error("the value isn't an enum")),
+                    });
+                    variant.unwrap_or_else(|error| Err(error.to_exception(cx)))
+                }),
+                _ => {}
             }
         })
     }
@@ -567,6 +570,184 @@ fn struct_field(value: &dyn PartialReflect, index: usize) -> Option<&dyn Partial
     }
 }
 
+/// The field `index` of `value`, if it's a struct, or of its variant, if it's
+/// an enum: a step of a [`Live`] value's path.
+fn path_field(value: &dyn PartialReflect, index: usize) -> Option<&dyn PartialReflect> {
+    match value.reflect_ref() {
+        ReflectRef::Struct(value) => value.field_at(index),
+        ReflectRef::Enum(value) => value.field_at(index),
+        _ => None,
+    }
+}
+
+/// How scripts see an enum: [`enum_kind`].
+enum EnumKind {
+    /// The name of its variant, as none has fields.
+    Fieldless,
+    /// `null` for `None`, or else its value: an `Option`.
+    Option,
+    /// An object of its class.
+    Object,
+}
+
+fn enum_kind(info: &EnumInfo) -> EnumKind {
+    let path = info.type_path_table();
+    if path.module_path() == Some("core::option") && path.ident() == Some("Option") {
+        EnumKind::Option
+    } else if info
+        .iter()
+        .all(|variant| matches!(variant, VariantInfo::Unit(_)))
+    {
+        EnumKind::Fieldless
+    } else {
+        EnumKind::Object
+    }
+}
+
+/// An enum that isn't an object, as scripts see it: [`enum_to_js`].
+enum EnumValue<'v, 's> {
+    /// A fieldless enum's variant, or `null` for `None`, or what converting
+    /// it throws.
+    Js(Result<Value<'s>, Exception<'s>>),
+    /// The value of a `Some`, which scripts see in its place.
+    Some(&'v dyn PartialReflect),
+}
+
+/// `value` as scripts see it, if it's a fieldless enum or an `Option`.
+fn enum_to_js<'v, 's>(
+    cx: &mut Scope<'s, '_>,
+    value: &'v dyn PartialReflect,
+) -> Option<EnumValue<'v, 's>> {
+    let ReflectRef::Enum(value) = value.reflect_ref() else {
+        return None;
+    };
+    match enum_kind(value.get_represented_enum_info()?) {
+        EnumKind::Fieldless => Some(EnumValue::Js(cx.string(value.variant_name()))),
+        EnumKind::Option => Some(match value.field_at(0) {
+            Some(some) => EnumValue::Some(some),
+            None => EnumValue::Js(Ok(cx.null())),
+        }),
+        EnumKind::Object => None,
+    }
+}
+
+/// `value`, assigned to a field of the type `ty`, which `info` describes, as a
+/// value of that type: a boolean or a number to its own type, a BigInt to an
+/// `i64` or `u64`, wrapped to 64 bits as a typed setter does, or to an entity;
+/// a string to a `String`, `Cow<str>` or `char`, or to the variant of a
+/// fieldless enum it names; `null` or `undefined` to `None`, and any other
+/// value to `Some` of it, converted; and a reflected value of the type, a copy
+/// or a live one, to a copy of it. Throws a `TypeError`, or a `RangeError` for
+/// a number that the integer type doesn't hold, if it doesn't convert.
+fn from_js<'s>(
+    cx: &mut Scope<'s, '_>,
+    value: Value<'s>,
+    ty: TypeId,
+    info: Option<&'static TypeInfo>,
+) -> Result<Box<dyn PartialReflect>, Exception<'s>> {
+    /// Converts `value` to a `$type` with `$convert`, if `ty` is `$type`.
+    macro_rules! convert {
+        ($($type:ty => $convert:expr),* $(,)?) => {$(
+            if ty == TypeId::of::<$type>() {
+                let converted: $type = $convert;
+                return Ok(Box::new(converted));
+            }
+        )*};
+    }
+    convert! {
+        bool => value.as_bool().ok_or_else(|| cx.type_error("not a boolean"))?,
+        f32 => number(cx, value)? as f32,
+        f64 => number(cx, value)?,
+        i8 => integer(cx, value)?,
+        i16 => integer(cx, value)?,
+        i32 => integer(cx, value)?,
+        u8 => integer(cx, value)?,
+        u16 => integer(cx, value)?,
+        u32 => integer(cx, value)?,
+        isize => integer(cx, value)?,
+        usize => integer(cx, value)?,
+        i64 => bigint(cx, value)?.wrapping_i64(),
+        u64 => bigint(cx, value)?.wrapping_u64(),
+        Entity => entity_from_bits(bigint(cx, value)?.wrapping_u64())
+            .map_err(|error| error.to_exception(cx))?,
+        String => string(cx, value)?,
+        Cow<'static, str> => Cow::Owned(string(cx, value)?),
+        char => {
+            let string = string(cx, value)?;
+            let mut chars = string.chars();
+            match (chars.next(), chars.next()) {
+                (Some(char), None) => char,
+                _ => return Err(cx.type_error("not a string of one character")),
+            }
+        },
+    }
+    if let Some(TypeInfo::Enum(info)) = info {
+        match enum_kind(info) {
+            EnumKind::Fieldless => {
+                let name = string(cx, value)?;
+                if !info.contains_variant(&name) {
+                    let path = info.type_path_table();
+                    let ty = path.ident().unwrap_or(path.short_path());
+                    return Err(cx.type_error(&format!("'{name}' isn't a variant of {ty}")));
+                }
+                return Ok(Box::new(DynamicEnum::new(name, DynamicVariant::Unit)));
+            }
+            EnumKind::Option => {
+                if value.is_null() || value.is_undefined() {
+                    return Ok(Box::new(DynamicEnum::new("None", DynamicVariant::Unit)));
+                }
+                let Some(VariantInfo::Tuple(variant)) = info.variant("Some") else {
+                    return Err(cx.type_error("the Option has no Some"));
+                };
+                let Some(field) = variant.field_at(0) else {
+                    return Err(cx.type_error("the Option's Some has no value"));
+                };
+                let some = from_js(cx, value, field.type_id(), field.type_info())?;
+                let mut tuple = DynamicTuple::default();
+                tuple.insert_boxed(some);
+                return Ok(Box::new(DynamicEnum::new("Some", tuple)));
+            }
+            EnumKind::Object => {}
+        }
+    }
+    let copied = if let Some(value) = value.as_host::<Reflected>(cx) {
+        copy(&*value.0)
+    } else if let Some(value) = value.as_host::<Live>(cx) {
+        value.with(copy).map_err(|error| error.to_exception(cx))?
+    } else {
+        return Err(cx.type_error("not a value of the field's type"));
+    };
+    let copied = copied.map_err(|message| cx.type_error(&message))?;
+    if copied.get_represented_type_info().map(TypeInfo::type_id) != Some(ty) {
+        return Err(cx.type_error("not a value of the field's type"));
+    }
+    Ok(copied)
+}
+
+/// `value` if it's a number, or else a `TypeError`.
+fn number<'s>(cx: &mut Scope<'s, '_>, value: Value<'s>) -> Result<f64, Exception<'s>> {
+    value
+        .as_number()
+        .ok_or_else(|| cx.type_error("not a number"))
+}
+
+/// `value` as a `T`, if it's a safe integer that a `T` holds
+/// ([`number_to_integer`]).
+fn integer<'s, T: TryFrom<i64>>(
+    cx: &mut Scope<'s, '_>,
+    value: Value<'s>,
+) -> Result<T, Exception<'s>> {
+    let value = number(cx, value)?;
+    number_to_integer(value).map_err(|error| error.to_exception(cx))
+}
+
+/// `value` if it's a BigInt, or else a `TypeError`.
+fn bigint<'s>(cx: &mut Scope<'s, '_>, value: Value<'s>) -> Result<BigInt<'s>, Exception<'s>> {
+    value
+        .as_bigint()
+        .ok_or_else(|| cx.type_error("not a BigInt"))
+}
+
 /// Runs `f` with the field `index` of the struct `this` holds, to change it.
 fn with_field_mut<S: SourceMut, R>(
     this: &S,
@@ -613,7 +794,9 @@ fn copy(value: &dyn PartialReflect) -> Result<Box<dyn PartialReflect>, String> {
 }
 
 /// `value` as a JavaScript value: a boolean, number, BigInt or string, if
-/// it's one; or else a copy of it, in a [`Reflected`] of its type's class.
+/// it's one; a string or `null`, or what its value converts to, if it's a
+/// fieldless enum or an `Option` ([`enum_to_js`]); or else a copy of it, in a
+/// [`Reflected`] of its type's class.
 ///
 /// Throws a `TypeError` if `value` has no type, as a dynamic value can lack
 /// one, or can't be copied.
@@ -626,7 +809,16 @@ pub(crate) fn to_js<'s>(
         Ok(value) => return value,
         Err(ty) => ty,
     };
-    let class = classes.get::<Reflected>(cx, ty, || value.get_represented_type_info())?;
+    // Enums that aren't objects have no class, so a type that has one isn't
+    // one of them.
+    let class = match classes.made::<Reflected>(ty) {
+        Some(class) => class,
+        None => match enum_to_js(cx, value) {
+            Some(EnumValue::Js(value)) => return value,
+            Some(EnumValue::Some(some)) => return to_js(cx, classes, some),
+            None => classes.get::<Reflected>(cx, ty, || value.get_represented_type_info())?,
+        },
+    };
     let copy = copy(value).map_err(|message| cx.type_error(&message))?;
     Ok(cx.instance(&class, Reflected(copy)))
 }
@@ -925,6 +1117,65 @@ mod tests {
                 Ok("1.5".to_owned()),
             ]
         );
+    }
+
+    /// A fieldless enum converts to its variant's name, an `Option` to `null`
+    /// or its value, and any other enum to an object with its `variant`.
+    #[test]
+    fn converts_enums() {
+        #[derive(Reflect, Clone)]
+        enum Light {
+            Off,
+            Dim,
+        }
+        #[derive(Reflect, Clone)]
+        enum Shape {
+            Dot,
+            Circle { radius: f32 },
+        }
+        #[derive(Reflect, Clone)]
+        struct Lamp {
+            light: Light,
+            off: Light,
+            shape: Shape,
+            dot: Shape,
+            inner: Option<Inner>,
+            level: Option<u8>,
+            none: Option<f32>,
+        }
+        let lamp = Lamp {
+            light: Light::Dim,
+            off: Light::Off,
+            shape: Shape::Circle { radius: 2.0 },
+            dot: Shape::Dot,
+            inner: Some(sample().inner),
+            level: Some(3),
+            none: None,
+        };
+        let results = eval(
+            &lamp,
+            &[
+                "typeof v.light + ' ' + v.light + ' ' + v.off",
+                "v.shape + ' ' + v.shape.variant + ' ' + v.dot.variant",
+                "v.inner.label",
+                "v.level",
+                "v.none === null",
+                "v.shape.equals(v.shape)",
+                "Object.keys(Object.getPrototypeOf(v.shape)).join()",
+            ],
+        );
+        let expected = [
+            "string Dim Off",
+            "Circle { radius: 2.0 } Circle Dot",
+            "hi",
+            "3",
+            "true",
+            "true",
+            "variant",
+        ];
+        for (result, expected) in results.iter().zip(expected) {
+            assert_eq!(result.as_deref(), Ok(expected));
+        }
     }
 
     /// Primitives convert to JavaScript's own, of one type for each Rust

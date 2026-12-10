@@ -191,6 +191,18 @@ impl BigInt<'_> {
         let (value, lossless) = self.0.u64_value();
         lossless.then_some(value)
     }
+
+    /// The BigInt wrapped to 64 bits, as `BigInt.asIntN(64, value)`: what a
+    /// typed `i64` argument takes it as.
+    pub fn wrapping_i64(self) -> i64 {
+        self.0.i64_value().0
+    }
+
+    /// The BigInt wrapped to 64 bits, as `BigInt.asUintN(64, value)`: what a
+    /// typed `u64` argument takes it as.
+    pub fn wrapping_u64(self) -> u64 {
+        self.0.u64_value().0
+    }
 }
 
 impl<'s> Value<'s> {

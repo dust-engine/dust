@@ -693,6 +693,98 @@ mod tests {
     }
 
     #[derive(Reflect, Clone, Copy, PartialEq, Debug)]
+    enum Light {
+        Off,
+        Dim,
+        Bright,
+    }
+
+    #[derive(Reflect, Clone, Copy, PartialEq, Debug)]
+    enum Shape {
+        Dot,
+        Circle { radius: f32 },
+    }
+
+    #[derive(Resource, Reflect)]
+    struct Lantern {
+        light: Light,
+        shape: Shape,
+        anchor: Option<Point>,
+        level: Option<u8>,
+    }
+
+    /// Fieldless enums are their variants' names, which scripts assign;
+    /// `Option`s are `null` or their values, which scripts assign or replace
+    /// with `null`; and other enums are objects of their classes.
+    #[test]
+    fn scripts_use_enums() {
+        let mut app = App::new();
+        app.add_plugins(JsPlugin).register_type::<Lantern>();
+        let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
+        world.insert_resource(Lantern {
+            light: Light::Dim,
+            shape: Shape::Circle { radius: 2.0 },
+            anchor: Some(Point { x: 1.0, y: 2.0 }),
+            level: None,
+        });
+        let eval = eval_console_command;
+        eval(world, "var l = world.resource('Lantern'); var a = l.anchor").unwrap();
+        for (source, result) in [
+            ("typeof l.light + ' ' + l.light", "string Dim"),
+            ("l.shape.variant", "Circle"),
+            ("String(l.shape)", "Circle { radius: 2.0 }"),
+            ("a.x + a.y", "3"),
+            ("l.level", "null"),
+        ] {
+            assert_eq!(eval(world, source).as_deref(), Ok(result), "{source}");
+        }
+
+        world.clear_trackers();
+        eval(world, "l.light = 'Bright'; l.level = 7; a.y = 5").unwrap();
+        assert!(world.is_resource_changed::<Lantern>());
+        let lamp = world.resource::<Lantern>();
+        assert_eq!(
+            (lamp.light, lamp.anchor, lamp.level),
+            (Light::Bright, Some(Point { x: 1.0, y: 5.0 }), Some(7))
+        );
+
+        eval(world, "l.anchor = null; l.level = undefined").unwrap();
+        let lamp = world.resource::<Lantern>();
+        assert_eq!((lamp.anchor, lamp.level), (None, None));
+        assert_eq!(
+            first_line(eval(world, "a.x")),
+            "TypeError: the value doesn't have this field of its type"
+        );
+        eval(world, "var p = world.resource('Lantern'); l.anchor = a").unwrap_err();
+        world.resource_mut::<Lantern>().anchor = Some(Point { x: 3.0, y: 4.0 });
+        eval(world, "l.shape = world.resource('Lantern').shape").unwrap();
+        assert_eq!(eval(world, "a.x").as_deref(), Ok("3"));
+
+        world.clear_trackers();
+        for (source, thrown) in [
+            (
+                "l.light = 'Dark'",
+                "TypeError: 'Dark' isn't a variant of Light",
+            ),
+            ("l.light = 1", "TypeError: not a string"),
+            (
+                "l.level = 300",
+                "RangeError: 300 isn't a safe integer that u8 holds",
+            ),
+            ("l.level = '1'", "TypeError: not a number"),
+            ("l.anchor = 1", "TypeError: not a value of the field's type"),
+            (
+                "l.shape = 'Dot'",
+                "TypeError: not a value of the field's type",
+            ),
+        ] {
+            assert_eq!(first_line(eval(world, source)), thrown, "{source}");
+        }
+        assert!(!world.is_resource_changed::<Lantern>());
+    }
+
+    #[derive(Reflect, Clone, Copy, PartialEq, Debug)]
     struct Point {
         x: f32,
         y: f32,
