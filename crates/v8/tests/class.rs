@@ -592,3 +592,34 @@ fn constructors_carry_data() {
         ]
     );
 }
+
+/// Members named by a symbol are on the class's prototype under it, which
+/// only the scripts given it can name.
+#[test]
+fn names_members_with_symbols() {
+    struct Hidden(f64);
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    runtime.enter(&context, |cx| {
+        let read = cx.symbol("read");
+        let doubled = cx.symbol("doubled");
+        let class = cx.class("Hidden", |members: &mut Members<Hidden>| {
+            members.method(&read, |this: &Hidden, by: f64| this.0 * by);
+            members.getter(&doubled, |this: &Hidden| this.0 * 2.0);
+            members.getter("plain", |this: &Hidden| this.0);
+        });
+        let object = cx.instance(&class, Hidden(3.0));
+        cx.set_global("h", object, Access::Writable).unwrap();
+        let read = read.value(cx);
+        cx.set_global("read", read, Access::Writable).unwrap();
+        let doubled = doubled.value(cx);
+        cx.set_global("doubled", doubled, Access::Writable).unwrap();
+        assert_eq!(cx.eval("h[read](5) + h[doubled] + h.plain").unwrap(), "24");
+        assert_eq!(cx.eval("String(read)").unwrap(), "Symbol(read)");
+        assert_eq!(
+            cx.eval("Object.getOwnPropertyNames(Object.getPrototypeOf(h)).join()")
+                .unwrap(),
+            "plain,constructor"
+        );
+    });
+}

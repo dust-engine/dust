@@ -185,3 +185,87 @@ fn sets_read_only_globals() {
         "false"
     );
 }
+
+/// `compile_function` makes a function, which Rust can call, or throws what
+/// compiling it throws.
+#[test]
+fn compiles_and_calls_functions() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    runtime.enter(&context, |cx| {
+        let add = cx
+            .compile_function(&["a", "b"], "return this.base + a + b + globalThis.extra;")
+            .ok()
+            .unwrap();
+        cx.eval("globalThis.extra = 1000").unwrap();
+        let make = cx
+            .compile_function(&[], "return { base: 100 };")
+            .ok()
+            .unwrap();
+        let undefined = cx.undefined();
+        let this = make.call(cx, undefined, &[]).ok().unwrap();
+        let (one, two) = (cx.number(1.0), cx.number(2.0));
+        let sum = add.call(cx, this, &[one, two]).ok().unwrap();
+        assert_eq!(sum.as_number(), Some(1103.0));
+
+        let thrower = cx
+            .compile_function(&[], "throw new RangeError('no');")
+            .ok()
+            .unwrap();
+        let Err(thrown) = thrower.call(cx, undefined, &[]) else {
+            panic!("the call didn't throw");
+        };
+        let thrown = thrown.value();
+        cx.set_global("thrown", thrown, Access::Writable).unwrap();
+        assert_eq!(cx.eval("String(thrown)").unwrap(), "RangeError: no");
+
+        let Err(thrown) = cx.compile_function(&[], "syntax error") else {
+            panic!("compiling a syntax error didn't throw");
+        };
+        let thrown = thrown.value();
+        cx.set_global("thrown", thrown, Access::Writable).unwrap();
+        assert!(cx.eval("thrown instanceof SyntaxError").unwrap() == "true");
+
+        let Err(thrown) = one.call(cx, undefined, &[]) else {
+            panic!("calling a number didn't throw");
+        };
+        let thrown = thrown.value();
+        cx.set_global("thrown", thrown, Access::Writable).unwrap();
+        assert_eq!(
+            cx.eval("String(thrown)").unwrap(),
+            "TypeError: not a function"
+        );
+    });
+}
+
+/// Each context holds its own values for Rust, which scripts can't see.
+#[test]
+fn holds_values_per_context() {
+    let mut runtime = Runtime::new();
+    let first = runtime.new_context();
+    let key = runtime.enter(&first, |cx| cx.context_key("test"));
+    let second = runtime.new_context();
+    runtime.enter(&first, |cx| {
+        assert!(cx.context_value(&key).is_none());
+        let make = cx
+            .compile_function(&[], "return { answer: 42 };")
+            .ok()
+            .unwrap();
+        let undefined = cx.undefined();
+        let value = make.call(cx, undefined, &[]).ok().unwrap();
+        cx.set_context_value(&key, value);
+    });
+    runtime.enter(&second, |cx| {
+        assert!(cx.context_value(&key).is_none());
+    });
+    runtime.enter(&first, |cx| {
+        let value = cx.context_value(&key).unwrap();
+        cx.set_global("held", value, Access::Writable).unwrap();
+        assert_eq!(cx.eval("held.answer").unwrap(), "42");
+        assert_eq!(
+            cx.eval("Object.getOwnPropertySymbols(globalThis).length")
+                .unwrap(),
+            "0"
+        );
+    });
+}

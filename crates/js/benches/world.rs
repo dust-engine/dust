@@ -159,14 +159,20 @@ fn component_get(b: &mut Bencher) {
     bench(b, "", "world.get(m, Moving).speed");
 }
 
-/// A field of a struct field: a live value of the struct each read.
+/// A field of a struct field: a nested value of the struct each read.
 #[bench]
 fn nested_field(b: &mut Bencher) {
     bench(b, COMPONENT, "c.position.x");
 }
 
-/// A field of a kept live value of a struct field, a path of one field.
+/// A field of a kept nested value of a struct field.
 #[bench]
 fn kept_nested_field(b: &mut Bencher) {
     bench(b, "var p = world.get(m, Moving).position", "p.x");
+}
+
+/// A write to a field of a struct field.
+#[bench]
+fn nested_set(b: &mut Bencher) {
+    bench(b, COMPONENT, "(c.position.x = i)");
 }

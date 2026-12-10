@@ -170,25 +170,25 @@ impl<T: 'static> Members<T> {
     }
 
     /// An accessor named `name` that reads as what `get` returns.
-    pub fn getter<F, R>(&mut self, name: &str, get: F)
+    pub fn getter<F, R>(&mut self, name: impl Into<Name>, get: F)
     where
         F: Fn(&T) -> R + 'static,
         R: Returns,
     {
-        let member = sealed::Method::<T, (R, ())>::member(get, name, MemberKind::Getter);
+        let member = sealed::Method::<T, (R, ())>::member(get, name.into(), MemberKind::Getter);
         self.list.members.push(member);
     }
 
     /// An accessor named `name` whose setter calls `set` with the value
     /// assigned. What `set` returns is ignored, as JavaScript ignores what a
     /// setter returns.
-    pub fn setter<F, A, R>(&mut self, name: &str, set: F)
+    pub fn setter<F, A, R>(&mut self, name: impl Into<Name>, set: F)
     where
         F: Fn(&T, A) -> R + 'static,
         A: Primitive,
         R: Returns,
     {
-        let member = sealed::Method::<T, (R, (A,))>::member(set, name, MemberKind::Setter);
+        let member = sealed::Method::<T, (R, (A,))>::member(set, name.into(), MemberKind::Setter);
         self.list.members.push(member);
     }
 
@@ -198,14 +198,14 @@ impl<T: 'static> Members<T> {
     /// factor: f64| point.scale(factor)` or `|point: &Point, other: &Point|
     /// point.distance(other)`. A host object argument is a host object whose
     /// Rust value is a `U`; the method throws a `TypeError` for any other.
-    pub fn method<A>(&mut self, name: &str, method: impl Method<T, A>) {
-        let member = method.member(name, MemberKind::Method);
+    pub fn method<A>(&mut self, name: impl Into<Name>, method: impl Method<T, A>) {
+        let member = method.member(name.into(), MemberKind::Method);
         self.list.members.push(member);
     }
 
     /// An accessor named `name` that reads as what `get` returns, or throws
     /// what it throws.
-    pub fn js_getter<F>(&mut self, name: &str, get: F)
+    pub fn js_getter<F>(&mut self, name: impl Into<Name>, get: F)
     where
         F: for<'s> Fn(&T, &mut Scope<'s, '_>) -> Result<Value<'s>, Exception<'s>> + 'static,
     {
@@ -227,13 +227,13 @@ impl<T: 'static> Members<T> {
         }
 
         let call = call::<T, F>.map_fn_to();
-        let member = Member::new(name, MemberKind::Getter, call, &[], 0, get);
+        let member = Member::new(name.into(), MemberKind::Getter, call, &[], 0, get);
         self.list.members.push(member);
     }
 
     /// An accessor named `name` whose setter calls `set` with the value
     /// assigned, and throws what it throws.
-    pub fn js_setter<F>(&mut self, name: &str, set: F)
+    pub fn js_setter<F>(&mut self, name: impl Into<Name>, set: F)
     where
         F: for<'s> Fn(&T, &mut Scope<'s, '_>, Value<'s>) -> Result<(), Exception<'s>> + 'static,
     {
@@ -254,7 +254,7 @@ impl<T: 'static> Members<T> {
         }
 
         let call = call::<T, F>.map_fn_to();
-        let member = Member::new(name, MemberKind::Setter, call, &[], 1, set);
+        let member = Member::new(name.into(), MemberKind::Setter, call, &[], 1, set);
         self.list.members.push(member);
     }
 
@@ -267,7 +267,7 @@ impl<T: 'static> Members<T> {
 
     /// A method named `name`, which calls `method` with the arguments it's
     /// called with, and returns what it returns, or throws what it throws.
-    pub fn js_method<F>(&mut self, name: &str, method: F)
+    pub fn js_method<F>(&mut self, name: impl Into<Name>, method: F)
     where
         F: for<'s> Fn(&T, &mut Scope<'s, '_>, Arguments<'s>) -> Result<Value<'s>, Exception<'s>>
             + 'static,
@@ -295,7 +295,7 @@ impl<T: 'static> Members<T> {
         }
 
         let call = call::<T, F>.map_fn_to();
-        let member = Member::new(name, MemberKind::Method, call, &[], 0, method);
+        let member = Member::new(name.into(), MemberKind::Method, call, &[], 0, method);
         self.list.members.push(member);
     }
 }
@@ -453,12 +453,12 @@ mod sealed {
 
     pub trait Method<T, A> {
         /// The member, named `name`, of the kind `kind`.
-        fn member(self, name: &str, kind: MemberKind) -> Member;
+        fn member(self, name: Name, kind: MemberKind) -> Member;
     }
 
     /// A member of a class.
     pub struct Member {
-        pub(super) name: String,
+        pub(super) name: Name,
         pub(super) kind: MemberKind,
         /// The slow callback, which V8 calls from code it hasn't optimized.
         pub(super) call: v8::FunctionCallback,
@@ -660,7 +660,7 @@ macro_rules! method {
             R: Returns,
             $($type: Argument,)*
         {
-            fn member(self, name: &str, kind: MemberKind) -> Member {
+            fn member(self, name: Name, kind: MemberKind) -> Member {
                 #[allow(unused_mut, unused_variables, unused_assignments)]
                 fn slow<'s, T: 'static, F, R, $($type),*>(
                     scope: &mut v8::PinScope<'s, '_>,
@@ -920,7 +920,7 @@ impl<D: 'static> ClassData for D {
 
 impl Member {
     fn new<F: 'static>(
-        name: &str,
+        name: Name,
         kind: MemberKind,
         call: v8::FunctionCallback,
         fast: &'static [CFunction],
@@ -930,7 +930,7 @@ impl Member {
         let closure = (!JSWrappedObject::<F>::needs_no_storage())
             .then(|| Box::new(closure) as Box<dyn Closure>);
         Member {
-            name: name.to_owned(),
+            name,
             kind,
             call,
             fast,
@@ -982,28 +982,12 @@ impl Class {
         // which doesn't fail: V8 aborts when it runs out of memory.
         let function = template.get_function(scope).unwrap();
         if let Some(data) = &self.data {
-            let key = class_data_key(scope);
+            let key = RuntimeHandles::class_data_key(scope);
             let data = v8::Local::new(scope, data);
             function.set_private(scope, key, data.into());
         }
         Value(function.into())
     }
-}
-
-/// The private key under which a class's constructor holds the object that
-/// wraps its data, which scripts can't read or change.
-fn class_data_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
-    if let Some(key) = &scope.get_slot::<HostTemplates>().unwrap().class_data_key {
-        return v8::Local::new(scope, key);
-    }
-    let name = v8::String::new(scope, "dust_v8::class_data").unwrap();
-    let key = v8::Private::new(scope, Some(name));
-    let global = v8::Global::new(scope, key);
-    scope
-        .get_slot_mut::<HostTemplates>()
-        .unwrap()
-        .class_data_key = Some(global);
-    key
 }
 
 impl<'s> Scope<'s, '_> {
@@ -1287,7 +1271,7 @@ impl<'s> Scope<'s, '_> {
             name.into(),
             v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM,
         );
-        let mut accessors: Vec<(String, [Option<v8::Local<v8::FunctionTemplate>>; 2])> = Vec::new();
+        let mut accessors: Vec<(Name, [Option<v8::Local<v8::FunctionTemplate>>; 2])> = Vec::new();
         for member in members.members {
             let mut builder = v8::FunctionTemplate::builder_raw(member.call)
                 .signature(signature)
@@ -1305,12 +1289,8 @@ impl<'s> Scope<'s, '_> {
                 MemberKind::Getter => 0,
                 MemberKind::Setter => 1,
                 MemberKind::Method => {
-                    let key = v8::String::new(scope, &member.name).unwrap();
-                    prototype.set_with_attr(
-                        key.into(),
-                        function.into(),
-                        v8::PropertyAttribute::DONT_ENUM,
-                    );
+                    let key = member.name.key(scope);
+                    prototype.set_with_attr(key, function.into(), v8::PropertyAttribute::DONT_ENUM);
                     continue;
                 }
             };
@@ -1324,13 +1304,8 @@ impl<'s> Scope<'s, '_> {
             }
         }
         for (name, [getter, setter]) in accessors {
-            let key = v8::String::new(scope, &name).unwrap();
-            prototype.set_accessor_property(
-                key.into(),
-                getter,
-                setter,
-                v8::PropertyAttribute::NONE,
-            );
+            let key = name.key(scope);
+            prototype.set_accessor_property(key, getter, setter, v8::PropertyAttribute::NONE);
         }
         class
     }
@@ -1418,7 +1393,7 @@ impl<'s> Value<'s> {
     pub fn as_class_data<D: 'static>(self, cx: &mut Scope<'s, '_>) -> Option<&'s D> {
         let function = v8::Local::<v8::Function>::try_from(self.0).ok()?;
         let scope = &mut cx.0;
-        let key = class_data_key(scope);
+        let key = RuntimeHandles::class_data_key(scope);
         let data = function.get_private(scope, key)?;
         // SAFETY: the function, which the scope keeps alive, keeps its data
         // alive, as scripts can't change a private property.
@@ -1559,7 +1534,7 @@ impl<T: 'static> JSWrappedObject<T> {
 
     /// An object made to wrap `value`.
     fn object<'s>(scope: &mut v8::PinScope<'s, '_>, value: T) -> v8::Local<'s, v8::Object> {
-        let templates = scope.get_slot::<HostTemplates>().unwrap();
+        let templates = scope.get_slot::<RuntimeHandles>().unwrap();
         let template = match &templates.data {
             Some(template) => v8::Local::new(scope, template),
             None => {
@@ -1568,7 +1543,7 @@ impl<T: 'static> JSWrappedObject<T> {
                 let class = v8::FunctionTemplate::builder(illegal_constructor).build(scope);
                 let template = class.instance_template(scope);
                 let global = v8::Global::new(scope, template);
-                scope.get_slot_mut::<HostTemplates>().unwrap().data = Some(global);
+                scope.get_slot_mut::<RuntimeHandles>().unwrap().data = Some(global);
                 template
             }
         };
@@ -1642,16 +1617,34 @@ impl<'s> Scope<'s, '_> {
     }
 }
 
-/// A runtime's templates, in a slot of its isolate, where functions and
-/// members find them, each made the first time.
+/// The handles a runtime makes once and keeps, in a slot of its isolate,
+/// each made the first time it's needed.
 #[derive(Default)]
-pub(crate) struct HostTemplates {
+pub(crate) struct RuntimeHandles {
     /// The template of functions', members' and classes' data, objects that
     /// only wrap their wrappables.
     data: Option<v8::Global<v8::ObjectTemplate>>,
     /// The key of the private property of a class's constructor that holds
-    /// its data ([`class_data_key`]).
+    /// its data ([`RuntimeHandles::class_data_key`]).
     class_data_key: Option<v8::Global<v8::Private>>,
+}
+
+impl RuntimeHandles {
+    /// The private key under which a class's constructor holds the object
+    /// that wraps its data, which scripts can't read or change.
+    fn class_data_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
+        if let Some(key) = &scope.get_slot::<RuntimeHandles>().unwrap().class_data_key {
+            return v8::Local::new(scope, key);
+        }
+        let name = v8::String::new(scope, "dust_v8::class_data").unwrap();
+        let key = v8::Private::new(scope, Some(name));
+        let global = v8::Global::new(scope, key);
+        scope
+            .get_slot_mut::<RuntimeHandles>()
+            .unwrap()
+            .class_data_key = Some(global);
+        key
+    }
 }
 
 /// Stops scripts from constructing this host object directly.
@@ -1668,4 +1661,78 @@ fn illegal_constructor<'s>(
 ) {
     let error = Scope::wrap(scope).type_error("Illegal constructor");
     scope.throw_exception(error.0);
+}
+
+/// A member's name ([`Members`]): a string, as `&'static str` and `String`
+/// convert to, or a [`Symbol`], as `&Symbol` does, which scripts name only if
+/// they're given it.
+#[derive(Clone, PartialEq)]
+pub struct Name(NameKind);
+
+#[derive(Clone, PartialEq)]
+enum NameKind {
+    String(Cow<'static, str>),
+    Symbol(v8::Global<v8::Symbol>),
+}
+
+impl Name {
+    /// The name as a property key.
+    fn key<'s>(&self, scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Name> {
+        match &self.0 {
+            // An ASCII `&'static str` is a string V8 reads where it is,
+            // rather than copying it.
+            NameKind::String(Cow::Borrowed(name)) if name.is_ascii() => {
+                v8::String::new_external_onebyte_static(scope, name.as_bytes())
+                    .unwrap()
+                    .into()
+            }
+            NameKind::String(name) => v8::String::new(scope, name).unwrap().into(),
+            NameKind::Symbol(symbol) => v8::Local::new(scope, symbol).into(),
+        }
+    }
+}
+
+impl From<&'static str> for Name {
+    fn from(name: &'static str) -> Name {
+        Name(NameKind::String(Cow::Borrowed(name)))
+    }
+}
+
+impl From<String> for Name {
+    fn from(name: String) -> Name {
+        Name(NameKind::String(Cow::Owned(name)))
+    }
+}
+
+impl From<&Symbol> for Name {
+    fn from(symbol: &Symbol) -> Name {
+        Name(NameKind::Symbol(symbol.0.clone()))
+    }
+}
+
+/// A JavaScript symbol that Rust keeps, for as long as the runtime that made it
+/// ([`Scope::symbol`]), and gives scripts as a value in any of its contexts
+/// ([`Symbol::value`]). Rust names class members with one that only the
+/// scripts it gives it to can name.
+#[derive(Clone)]
+pub struct Symbol(v8::Global<v8::Symbol>);
+
+impl Symbol {
+    /// The symbol, for scripts.
+    pub fn value<'s>(&self, cx: &mut Scope<'s, '_>) -> Value<'s> {
+        Value(v8::Local::new(&cx.0, &self.0).into())
+    }
+}
+
+impl<'s> Scope<'s, '_> {
+    /// A new symbol, unique, whose description is `description`.
+    ///
+    /// Panics if `description` is too long for a JavaScript string.
+    pub fn symbol(&mut self, description: &str) -> Symbol {
+        let scope = &mut self.0;
+        let description = v8::String::new(scope, description)
+            .expect("the description is too long for a JavaScript string");
+        let symbol = v8::Symbol::new(scope, Some(description));
+        Symbol(v8::Global::new(scope, symbol))
+    }
 }

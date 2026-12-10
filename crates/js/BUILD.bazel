@@ -14,7 +14,8 @@ rust_library(
     crate_name = "dust_js",
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
-    compile_data = ["Cargo.toml"],
+    # The JavaScript `include_str!` includes.
+    compile_data = ["Cargo.toml"] + glob(["src/**/*.js"]),
     edition = "2024",
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + ["//crates/v8:dust_v8"],

@@ -40,9 +40,10 @@ pub use console::{
     InternalProperty, ObjectId, ObjectPreview, Part, PrivateProperty, Properties,
     PropertyDescriptor, PropertyPreview, RemoteObject, StackFrame, Style, Styled, ValueType,
 };
-use host::HostTemplates;
+use host::RuntimeHandles;
 pub use host::{
-    Arguments, Class, Error, HostInterceptor, Key, Members, Method, Primitive, Returns,
+    Arguments, Class, Error, HostInterceptor, Key, Members, Method, Name, Primitive, Returns,
+    Symbol,
 };
 
 /// A JavaScript runtime, a V8 isolate: a heap, and the scripts that run in
@@ -75,7 +76,7 @@ impl Runtime {
         });
         let mut isolate = v8::Isolate::new(v8::CreateParams::default());
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
-        isolate.set_slot(HostTemplates::default());
+        isolate.set_slot(RuntimeHandles::default());
         Runtime {
             inspector: None,
             isolate,
@@ -156,6 +157,13 @@ pub enum Access {
     /// after them. Nor can Rust replace it.
     ReadOnly,
 }
+
+/// A key of the values contexts hold for Rust ([`Scope::set_context_value`]),
+/// which Rust makes once ([`Scope::context_key`]) and keeps: a private
+/// property of each context's global object, which scripts can't see, and
+/// which lives as long as the context. It can be used in any context of the
+/// runtime that made it.
+pub struct ContextKey(v8::Global<v8::Private>);
 
 /// A JavaScript value, for as long as the [`Scope`] it came from.
 #[derive(Clone, Copy)]
@@ -242,6 +250,26 @@ impl<'s> Value<'s> {
         v8::Local::<v8::BigInt>::try_from(self.0).ok().map(BigInt)
     }
 
+    /// Calls the value, a function, with `this` and `args`, and returns what
+    /// it returns, or what it throws: a `TypeError` if it isn't a function.
+    pub fn call(
+        self,
+        cx: &mut Scope<'s, '_>,
+        this: Value<'s>,
+        args: &[Value<'s>],
+    ) -> Result<Value<'s>, Exception<'s>> {
+        let Ok(function) = v8::Local::<v8::Function>::try_from(self.0) else {
+            return Err(cx.type_error("not a function"));
+        };
+        // SAFETY: `Value` is a transparent wrapper of `Local<Value>`.
+        let args = unsafe { &*(args as *const [Value<'s>] as *const [v8::Local<'s, v8::Value>]) };
+        v8::tc_scope!(let scope, &mut cx.0);
+        match function.call(scope, this.0, args) {
+            Some(value) => Ok(Value(value)),
+            None => Err(Exception(scope.exception().unwrap())),
+        }
+    }
+
     /// The value if it's a string, without converting it. A lone surrogate
     /// becomes U+FFFD.
     pub fn as_string(self, cx: &mut Scope<'s, '_>) -> Option<String> {
@@ -324,6 +352,11 @@ impl<'s> Exception<'s> {
     /// returning it as an `Err`.
     pub fn new(value: Value<'s>) -> Exception<'s> {
         Exception(value.0)
+    }
+
+    /// The value thrown.
+    pub fn value(&self) -> Value<'s> {
+        Value(self.0)
     }
 }
 
@@ -474,5 +507,72 @@ impl<'s, 'i> Scope<'s, 'i> {
         } else {
             Err(format!("globalThis.{name} can't be replaced"))
         }
+    }
+
+    /// A function of the scope's context whose parameters are `params` and
+    /// whose code is `body`, as `new Function(...params, body)` makes, or what
+    /// compiling it throws, such as a `SyntaxError`. Its code sees only its
+    /// parameters and the context's globals.
+    pub fn compile_function(
+        &mut self,
+        params: &[&str],
+        body: &str,
+    ) -> Result<Value<'s>, Exception<'s>> {
+        let Some(body) = v8::String::new(&self.0, body) else {
+            return Err(self.range_error("the function is too long"));
+        };
+        let mut names = Vec::with_capacity(params.len());
+        for param in params {
+            match v8::String::new(&self.0, param) {
+                Some(name) => names.push(name),
+                None => return Err(self.range_error("the parameter's name is too long")),
+            }
+        }
+        let mut source = v8::script_compiler::Source::new(body, None);
+        v8::tc_scope!(let scope, &mut self.0);
+        let function = v8::script_compiler::compile_function(
+            scope,
+            &mut source,
+            &names,
+            &[],
+            v8::script_compiler::CompileOptions::NoCompileOptions,
+            v8::script_compiler::NoCacheReason::NoReason,
+        );
+        match function {
+            Some(function) => Ok(Value(function.into())),
+            None => Err(Exception(scope.exception().unwrap())),
+        }
+    }
+
+    /// A new key of values that contexts hold for Rust
+    /// ([`Scope::set_context_value`]), unique, whose description is
+    /// `description`.
+    ///
+    /// Panics if `description` is too long for a JavaScript string.
+    pub fn context_key(&mut self, description: &str) -> ContextKey {
+        let scope = &mut self.0;
+        let description = v8::String::new(scope, description)
+            .expect("the description is too long for a JavaScript string");
+        let key = v8::Private::new(scope, Some(description));
+        ContextKey(v8::Global::new(scope, key))
+    }
+
+    /// The value the scope's context holds for `key`
+    /// ([`Scope::set_context_value`]), if any.
+    pub fn context_value(&mut self, key: &ContextKey) -> Option<Value<'s>> {
+        let key = v8::Local::new(&self.0, &key.0);
+        let global = self.0.get_current_context().global(&self.0);
+        let value = global.get_private(&self.0, key)?;
+        (!value.is_undefined()).then_some(Value(value))
+    }
+
+    /// Has the scope's context hold `value` for `key`, in place of what it
+    /// holds for it, for as long as the context exists. Only Rust can read
+    /// it, with the key ([`Scope::context_value`]).
+    pub fn set_context_value(&mut self, key: &ContextKey, value: Value<'s>) {
+        let key = v8::Local::new(&self.0, &key.0);
+        let global = self.0.get_current_context().global(&self.0);
+        // Setting a private property of an ordinary object runs no script.
+        global.set_private(&self.0, key, value.0);
     }
 }

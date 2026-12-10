@@ -798,6 +798,91 @@ mod tests {
         tag: String,
     }
 
+    /// A struct nested in a component is an object of its type's class, which
+    /// reads and writes the component each time, and compares and assigns as
+    /// a reflected value does.
+    #[test]
+    fn scripts_use_nested_values() {
+        let mut app = App::new();
+        app.add_plugins(JsPlugin).register_type::<Body>();
+        let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
+        let body = |x| Body {
+            position: Point { x, y: 2.0 },
+            mass: 1.0,
+            tag: String::new(),
+        };
+        let first = world.spawn(body(1.0)).id();
+        let second = world.spawn(body(5.0)).id();
+        let eval = eval_console_command;
+        eval(
+            world,
+            &format!(
+                "var Body = world.component('Body'); var a = world.get({}, Body); \
+                 var b = world.get({}, Body); var p = a.position",
+                bigint(first),
+                bigint(second)
+            ),
+        )
+        .unwrap();
+        for (source, result) in [
+            ("p.constructor.name", "Point"),
+            ("p.constructor === b.position.constructor", "true"),
+            ("p === a.position", "false"),
+            ("Object.keys(Object.getPrototypeOf(p)).join()", "x,y"),
+            ("String(p)", "dust_js::tests::Point { x: 1.0, y: 2.0 }"),
+            ("p.equals(a.position)", "true"),
+            ("p.equals(b.position)", "false"),
+            ("a.equals(b)", "false"),
+            ("(p.x = 3, a.position.x)", "3"),
+        ] {
+            assert_eq!(eval(world, source).as_deref(), Ok(result), "{source}");
+        }
+        assert_eq!(world.get::<Body>(first).unwrap().position.x, 3.0);
+
+        eval(world, "b.position = p").unwrap();
+        assert_eq!(world.get::<Body>(second).unwrap().position.x, 3.0);
+        assert!(eval(world, "a.equals(b)").is_ok_and(|equal| equal == "true"));
+        assert_eq!(
+            first_line(eval(world, "a.position = a")),
+            "TypeError: not a value of the field's type"
+        );
+
+        world.despawn(first);
+        assert_eq!(
+            first_line(eval(world, "p.x")),
+            "TypeError: the entity doesn't exist"
+        );
+    }
+
+    /// Each context has the classes of nested values, made the first time it
+    /// needs them.
+    #[test]
+    fn nested_values_work_in_each_context() {
+        let mut app = App::new();
+        app.add_plugins(JsPlugin).register_type::<Body>();
+        let world = app.world_mut();
+        let entity = world
+            .spawn(Body {
+                position: Point { x: 1.0, y: 2.0 },
+                mass: 1.0,
+                tag: String::new(),
+            })
+            .id();
+        let mut runtime = world.remove_non_send::<Runtime>().unwrap();
+        let consoles = [Console::new(&mut runtime), Console::new(&mut runtime)];
+        let source = format!(
+            "world.get({}, world.component('Body')).position.y",
+            bigint(entity)
+        );
+        for console in &consoles {
+            let read = console.world.set(world, || {
+                runtime.enter(&console.context, |cx| cx.eval(&source))
+            });
+            assert_eq!(read.as_deref(), Ok("2"));
+        }
+    }
+
     #[derive(Component, Reflect)]
     #[reflect(Component)]
     #[component(immutable)]
