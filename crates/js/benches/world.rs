@@ -75,15 +75,7 @@ fn contains(b: &mut Bencher) {
     bench(b, ENTITY, "world.contains(e)");
 }
 
-#[bench]
-fn equals(b: &mut Bencher) {
-    bench(b, ENTITY, "e.equals(e)");
-}
 
-#[bench]
-fn to_string(b: &mut Bencher) {
-    bench(b, ENTITY, "e.toString().length");
-}
 
 /// Despawning an entity that isn't there: the call, and Bevy's lookup.
 #[bench]

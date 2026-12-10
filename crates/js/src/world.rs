@@ -1,16 +1,14 @@
 //! `globalThis.world`: the Bevy world, as scripts see it, while Rust makes it
 //! available to them.
 
-use std::borrow::Cow;
 use std::rc::Rc;
 
-use bevy::ecs::entity::Entity;
 use bevy::ecs::reflect::AppTypeRegistry;
 use bevy::reflect::ReflectFromPtr;
 use dust_v8::{Error, Exception, Members, Scope};
 
 use crate::Scoped;
-use crate::reflect::{self, Classes, Reflected, ResourceType};
+use crate::reflect::{Classes, ResourceType, entity_from_bits};
 
 /// The Bevy world, for scripts. Its class is named `World`
 /// ([`JsPlugin`](crate::JsPlugin)), so that a console shows it as `#<World>`.
@@ -32,8 +30,11 @@ use crate::reflect::{self, Classes, Reflected, ResourceType};
 ///   or `null` if the world doesn't have it. Throws a `TypeError` if no type
 ///   in the world's `AppTypeRegistry` has the name.
 ///
-/// An entity is a reflected value ([`reflect`]), of the class `Entity`, and a
-/// resource's handle one of the class of its type.
+/// An entity is a BigInt, of its bits
+/// ([`Entity::to_bits`](bevy::ecs::entity::Entity::to_bits)), which the
+/// methods that take one throw a `TypeError` for if no entity has them; and a
+/// resource's handle is a reflected value ([`reflect`]) of the class of its
+/// type.
 pub(crate) struct World {
     /// The world, while Rust sets it.
     scoped: Rc<Scoped<bevy::ecs::world::World>>,
@@ -51,15 +52,11 @@ impl World {
         members.getter("entityCount", |world: &World| {
             world.with_typed(|world| world.entity_count())
         });
-        members.js_method("spawn", |world, cx, _| {
-            let entity = world.with(cx, |world| world.spawn_empty().id())?;
-            reflect::to_js(cx, &world.classes, &entity)
+        members.method("spawn", |world: &World| {
+            world.with_typed(|world| world.spawn_empty().id().to_bits())
         });
-        members.method("despawn", |world: &World, entity: &Reflected| {
-            let entity = entity
-                .downcast_ref::<Entity>()
-                .copied()
-                .ok_or(Error::TypeError(Cow::Borrowed("not an Entity")))?;
+        members.method("despawn", |world: &World, entity: u64| {
+            let entity = entity_from_bits(entity)?;
             // Not `World::despawn`, which logs a warning if it isn't there.
             world.with_typed(|world| match world.get_entity_mut(entity) {
                 Ok(entity) => {
@@ -69,11 +66,8 @@ impl World {
                 Err(_) => false,
             })
         });
-        members.method("contains", |world: &World, entity: &Reflected| {
-            let entity = entity
-                .downcast_ref::<Entity>()
-                .copied()
-                .ok_or(Error::TypeError(Cow::Borrowed("not an Entity")))?;
+        members.method("contains", |world: &World, entity: u64| {
+            let entity = entity_from_bits(entity)?;
             world.with_typed(|world| world.entities().contains(entity))
         });
         members.js_method("resource", |world, cx, mut args| {

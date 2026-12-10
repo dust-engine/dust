@@ -1,12 +1,13 @@
 //! Reflected values, for scripts: any value Bevy reflects
-//! ([`PartialReflect`]), such as an [`Entity`](bevy::ecs::entity::Entity), as
-//! a JavaScript value ([`to_js`]).
+//! ([`PartialReflect`]), as a JavaScript value ([`to_js`]).
 //!
 //! Booleans, numbers and strings become JavaScript's own, of one type for each
 //! Rust type, whatever the value: `i64` and `u64` become BigInts, which hold
 //! them exactly; `isize` and `usize`, sizes and indices, which scripts do
 //! arithmetic with, numbers, and converting one that isn't a safe integer
 //! (past 2^53 - 1), which a number can't hold exactly, throws a `RangeError`.
+//! An [`Entity`] becomes a BigInt too, of its bits ([`Entity::to_bits`]), so
+//! that two of one entity are `===`.
 //! Any other value becomes a [`Reflected`], a host object that holds a copy of
 //! it, of a class of its type, named for it (`Entity`), and made at runtime
 //! from its [`TypeInfo`] the first time a value of the type is made
@@ -19,8 +20,8 @@
 //! - an accessor for each of a struct's fields, which reads it as [`to_js`]
 //!   converts it; one of a field of a boolean or a number reads it as a
 //!   typed member, which V8 calls as a fast API call;
-//! - `toString()`, the value's `Debug` text, such as `5v1` for an entity, which
-//!   V8 doesn't call to describe it, as a console does (`[object Entity]`);
+//! - `toString()`, the value's `Debug` text, which V8 doesn't call to describe
+//!   it, as a console does (`[object Transform]`);
 //! - `equals(other)`, whether `other`, a reflected value, is equal to it
 //!   ([`PartialReflect::reflect_partial_eq`]), which throws a `TypeError` for
 //!   any other value: each conversion makes a new object, so two objects of
@@ -38,6 +39,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use bevy::ecs::component::ComponentId;
+use bevy::ecs::entity::Entity;
 use bevy::ecs::world::World;
 use bevy::reflect::structs::StructInfo;
 use bevy::reflect::{PartialReflect, Reflect, ReflectMut, ReflectRef, TypeInfo};
@@ -49,11 +51,11 @@ use crate::Scoped;
 /// A reflected value, for scripts: a host object that holds a copy of it.
 pub(crate) struct Reflected(Box<dyn PartialReflect>);
 
-impl Reflected {
-    /// The value, if it's a `T`.
-    pub(crate) fn downcast_ref<T: Reflect>(&self) -> Option<&T> {
-        self.0.try_downcast_ref()
-    }
+/// The entity whose bits ([`Entity::to_bits`]) are `bits`, as a script passes
+/// it, or a `TypeError` if none has them.
+pub(crate) fn entity_from_bits(bits: u64) -> Result<Entity, Error> {
+    Entity::try_from_bits(bits)
+        .ok_or_else(|| Error::TypeError(format!("{bits}n isn't an entity").into()))
 }
 
 /// A resource's handle, for scripts: a host object that reads the resource
@@ -167,6 +169,9 @@ impl Source for ResourceRef {
                 bool => bool: |value| Ok::<_, Error>(value),
                 f32 => f32: |value| Ok::<_, Error>(value),
                 f64 => f64: |value| Ok::<_, Error>(value),
+                i64 => i64: |value| Ok::<_, Error>(value),
+                u64 => u64: |value| Ok::<_, Error>(value),
+                Entity => u64: |value| entity_from_bits(value),
                 i8 => f64: |value| number_to_integer(value),
                 i16 => f64: |value| number_to_integer(value),
                 i32 => f64: |value| number_to_integer(value),
@@ -208,12 +213,6 @@ impl Source for ResourceRef {
                             _ => return Err(cx.type_error("not a string of one character")),
                         }
                     },
-                    i64 => bigint(cx, value)?
-                        .to_i64()
-                        .ok_or_else(|| cx.range_error("the BigInt isn't one that an i64 holds"))?,
-                    u64 => bigint(cx, value)?
-                        .to_u64()
-                        .ok_or_else(|| cx.range_error("the BigInt isn't one that a u64 holds"))?,
                 }
                 match value.as_host::<Reflected>(cx) {
                     Some(value)
@@ -385,6 +384,7 @@ impl Classes {
             u32 => u32: |value| Ok(value),
             i64 => i64: |value| Ok(value),
             u64 => u64: |value| Ok(value),
+            Entity => u64: |value| Ok(value.to_bits()),
             isize => f64: |value| isize_to_number(value).map_err(range_error),
             usize => f64: |value| usize_to_number(value).map_err(range_error),
         }
@@ -450,16 +450,6 @@ fn string<'s>(cx: &mut Scope<'s, '_>, value: Value<'s>) -> Result<String, Except
         .ok_or_else(|| cx.type_error("not a string"))
 }
 
-/// `value` if it's a BigInt, or else a `TypeError`.
-fn bigint<'s>(
-    cx: &mut Scope<'s, '_>,
-    value: Value<'s>,
-) -> Result<dust_v8::BigInt<'s>, Exception<'s>> {
-    value
-        .as_bigint()
-        .ok_or_else(|| cx.type_error("not a BigInt"))
-}
-
 /// A copy of `value`, or what copying it throws.
 fn copy(value: &dyn PartialReflect) -> Result<Box<dyn PartialReflect>, String> {
     match value.reflect_clone() {
@@ -510,6 +500,7 @@ pub(crate) fn to_js<'s>(
                 u32 => |value| Ok(cx.number(f64::from(*value))),
                 i64 => |value| Ok(cx.bigint_i64(*value)),
                 u64 => |value| Ok(cx.bigint_u64(*value)),
+                Entity => |value| Ok(cx.bigint_u64(value.to_bits())),
                 isize => |value| match isize_to_number(*value) {
                     Ok(value) => Ok(cx.number(value)),
                     Err(error) => Err(cx.range_error(&error)),
@@ -637,21 +628,18 @@ mod tests {
                 "typeof v.count",
                 "v",
                 "v.inner",
-                "v.entity",
-                "String(v.entity)",
-                "Object.getPrototypeOf(v.entity).constructor.name",
+                "typeof v.entity + ' ' + v.entity",
                 "Object.keys(Object.getPrototypeOf(v)).join()",
             ],
         );
+        let entity = format!("bigint {}", sample().entity.to_bits());
         let expected = [
             "1.5,200,-3,true,7,z,hi",
             "bigint 9007199254740993",
             "number",
             "[object Sample]",
             "[object Inner]",
-            "[object Entity]",
-            "3v0",
-            "Entity",
+            &entity,
             "x,small,negative,flag,big,count,letter,inner,entity",
         ];
         for (result, expected) in results.iter().zip(expected) {
@@ -744,16 +732,17 @@ mod tests {
 
     /// Each read makes a new copy, so copies of a value aren't `===`, but are
     /// `equals`, which takes only reflected values; and a script can't change
-    /// them.
+    /// them. Entities, which are BigInts, are `===`.
     #[test]
     fn compares_copies() {
         let results = eval(
             &sample(),
             &[
-                "v.entity === v.entity",
-                "v.entity.equals(v.entity)",
+                "v.inner === v.inner",
+                "v.inner.equals(v.inner)",
+                "v.inner.equals(v)",
                 "v.inner.equals(v.entity)",
-                "v.entity.equals(1)",
+                "v.entity === v.entity",
                 "v.x = 5; v.x",
             ],
         );
@@ -765,6 +754,7 @@ mod tests {
                 Ok("true".to_owned()),
                 Ok("false".to_owned()),
                 Err(wrong.to_owned()),
+                Ok("true".to_owned()),
                 Ok("1.5".to_owned()),
             ]
         );

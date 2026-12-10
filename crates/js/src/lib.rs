@@ -371,8 +371,8 @@ mod tests {
         assert!(world.get_non_send::<Console>().is_some());
     }
 
-    /// Scripts spawn and despawn entities, which are reflected values of the
-    /// class `Entity`, and can keep them across calls.
+    /// Scripts spawn and despawn entities, which are BigInts of their bits,
+    /// and can keep them across calls.
     #[test]
     fn scripts_handle_entities() {
         let mut app = App::new();
@@ -380,13 +380,13 @@ mod tests {
         let world = app.world_mut();
         with_console(world, |runtime, _| runtime.attach_console());
         eval_console_command(world, "var e = world.spawn()").unwrap();
-        assert_eq!(eval_console_command(world, "e").unwrap(), "Entity {}");
-        let spawned = eval_console_command(world, "String(e)").unwrap();
-        let found = world
-            .query::<Entity>()
-            .iter(world)
-            .any(|entity| entity.to_string() == spawned);
-        assert!(found, "{spawned} isn't in the world");
+        assert_eq!(eval_console_command(world, "typeof e").unwrap(), "bigint");
+        let bits = eval_console_command(world, "String(e)").unwrap();
+        let spawned = Entity::from_bits(bits.parse().unwrap());
+        assert!(
+            world.entities().contains(spawned),
+            "{spawned} isn't in the world"
+        );
         assert_eq!(
             eval_console_command(world, "world.contains(e)").unwrap(),
             "true"
@@ -399,23 +399,18 @@ mod tests {
             .unwrap(),
             "true,false,false"
         );
-        assert!(
-            !world
-                .query::<Entity>()
-                .iter(world)
-                .any(|entity| entity.to_string() == spawned)
-        );
-        // Fast methods, which take only reflected values.
+        assert!(!world.entities().contains(spawned));
+        // Fast methods, which take only BigInts.
         for source in [
             "world.despawn()",
             "world.despawn({})",
-            "world.despawn(world)",
+            "world.despawn(1)",
             "world.contains()",
-            "world.contains(world)",
+            "world.contains('1')",
         ] {
             assert_eq!(
                 first_line(eval_console_command(world, source)),
-                "TypeError: argument 1 isn't an object of the type the method takes",
+                "TypeError: argument 1 isn't a BigInt",
                 "{source}"
             );
         }
@@ -510,11 +505,14 @@ mod tests {
         let eval = eval_console_command;
         assert_eq!(
             eval(world, "var s = world.resource('Score'); s").unwrap(),
-            "Score {points: 3, ratio: 0.5, name: 'hi', owner: Entity}"
+            format!(
+                "Score {{points: 3, ratio: 0.5, name: 'hi', owner: {}n}}",
+                owner.to_bits()
+            )
         );
         assert_eq!(
             eval(world, "[s.points, s.ratio, s.name, s.owner].join()").unwrap(),
-            format!("3,0.5,hi,{owner}")
+            format!("3,0.5,hi,{}", owner.to_bits())
         );
         world.resource_mut::<Score>().points = 9;
         let hot = "(function () { let sum = 0; for (let i = 0; i < 100000; i++) \
@@ -528,10 +526,11 @@ mod tests {
         assert_eq!(
             eval(
                 world,
-                "[s.equals(world.resource('Score')), s.equals(s.owner)].join()"
+                "[s.equals(world.resource('Score')), s.owner === world.resource('Score').owner]\
+                 .join()"
             )
             .unwrap(),
-            "true,false"
+            "true,true"
         );
         assert_eq!(eval(world, "world.resource('Absent')").unwrap(), "null");
         for (source, thrown) in [
@@ -632,7 +631,7 @@ mod tests {
                 settings.count,
                 settings.title.as_str(),
                 settings.key,
-                settings.owner.to_string()
+                settings.owner.to_bits().to_string()
             ),
             (
                 0.25,
@@ -663,14 +662,11 @@ mod tests {
                 "t.count = 2 ** 53",
                 "RangeError: 9007199254740992 isn't a safe integer that usize holds",
             ),
-            ("t.seed = 1", "TypeError: not a BigInt"),
-            (
-                "t.seed = -1n",
-                "RangeError: the BigInt isn't one that a u64 holds",
-            ),
+            ("t.seed = 1", "TypeError: argument 1 isn't a BigInt"),
             ("t.title = 5", "TypeError: not a string"),
             ("t.key = 'ab'", "TypeError: not a string of one character"),
-            ("t.owner = t", "TypeError: not a value of the field's type"),
+            ("t.owner = t", "TypeError: argument 1 isn't a BigInt"),
+            ("t.owner = 0n", "TypeError: 0n isn't an entity"),
         ] {
             assert_eq!(first_line(eval(world, source)), thrown, "{source}");
         }
