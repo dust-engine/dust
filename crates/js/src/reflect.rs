@@ -8,34 +8,38 @@
 //! (past 2^53 - 1), which a number can't hold exactly, throws a `RangeError`.
 //! An [`Entity`] becomes a BigInt too, of its bits ([`Entity::to_bits`]), so
 //! that two of one entity are `===`.
-//! Any other value becomes a [`Reflected`], a host object that holds a copy of
-//! it, of a class of its type, named for it (`Entity`), and made at runtime
-//! from its [`TypeInfo`] the first time a value of the type is made
-//! ([`Classes`]). A resource's handle ([`Classes::resource`]), a [`ResourceRef`], holds
-//! no copy, but reads the resource from the world each time a script reads
-//! it, and throws a `TypeError` while the world isn't available or doesn't
-//! have the resource; it has a class of its type too, with the same members,
-//! distinct from the copies'. The class has:
+//!
+//! Any other value becomes a host object of a class of its type, named for it
+//! (`Transform`), and made at runtime from its [`TypeInfo`] the first time an
+//! object of the type is made ([`Classes`]): a [`Reflected`], which holds a
+//! copy of it; or a [`Live`] value, which holds none, but reads a resource or
+//! a component in the world, or a field of one, each time a script reads it
+//! ([`Classes::live`]), and throws a `TypeError` while the world isn't
+//! available or doesn't have it. Copies and live values have classes of their
+//! own. The class has:
 //!
 //! - an accessor for each of a struct's fields, which reads it as [`to_js`]
-//!   converts it; one of a field of a boolean or a number reads it as a
-//!   typed member, which V8 calls as a fast API call;
+//!   converts it, or, for a live value, as a live value of the field, if it
+//!   isn't a primitive; one of a field of a boolean, a number or an entity
+//!   reads it as a typed member, which V8 calls as a fast API call;
 //! - `toString()`, the value's `Debug` text, which V8 doesn't call to describe
 //!   it, as a console does (`[object Transform]`);
 //! - `equals(other)`, whether `other`, a reflected value, is equal to it
 //!   ([`PartialReflect::reflect_partial_eq`]), which throws a `TypeError` for
 //!   any other value: each conversion makes a new object, so two objects of
-//!   one value aren't `===`. A copy's takes only copies, and a handle's both.
+//!   one value aren't `===`. A copy's takes only copies, and a live value's
+//!   both.
 //!
-//! A script can't change a copy. A handle's accessors have setters, which
+//! A script can't change a copy. A live value's accessors have setters, which
 //! convert the value assigned to the field's type ([`Source::setters`]), and
-//! mark the resource changed. Only a struct's fields are accessors yet, not
-//! those of tuples, tuple structs and enums, nor the items of lists, arrays,
-//! maps and sets.
+//! mark its resource or component changed. The constructor of a live value's
+//! class is what scripts see as a component's class ([`Classes::component`]).
+//! Only a struct's fields are accessors yet, not those of tuples, tuple
+//! structs and enums, nor the items of lists, arrays, maps and sets.
 
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use bevy::ecs::component::ComponentId;
@@ -58,26 +62,50 @@ pub(crate) fn entity_from_bits(bits: u64) -> Result<Entity, Error> {
         .ok_or_else(|| Error::TypeError(format!("{bits}n isn't an entity").into()))
 }
 
-/// A resource's handle, for scripts: a host object that reads the resource
-/// from the world each time.
-pub(crate) struct ResourceRef {
+/// A live value, for scripts: a host object that reads a value in the world
+/// each time a script reads it, and changes it when a script assigns its
+/// fields: a resource, a component, or a field of either, at the end of a
+/// path of struct fields from it.
+pub(crate) struct Live {
     world: Rc<Scoped<World>>,
-    ty: ResourceType,
+    root: Root,
+    /// The indices of the struct fields from the root's value to this one.
+    path: Box<[u16]>,
 }
 
-/// A resource's type, for reading the resource through reflection.
-pub(crate) struct ResourceType {
+/// The resource or component a [`Live`] value is, or is in.
+#[derive(Clone, Copy)]
+pub(crate) struct Root {
+    /// The resource's or component's id.
     pub(crate) id: ComponentId,
-    /// Casts a pointer to the resource to a `dyn Reflect`
-    /// ([`ReflectFromPtr::raw_pointer_cast`](bevy::reflect::ReflectFromPtr::raw_pointer_cast)).
-    pub(crate) cast: fn(*mut ()) -> *mut dyn Reflect,
-    pub(crate) info: &'static TypeInfo,
+    /// The entity whose component it is, or `None` for a resource.
+    pub(crate) entity: Option<Entity>,
+    /// Casts a pointer to the value to a `dyn Reflect` of its type.
+    pub(crate) cast: Cast,
 }
+
+/// A cast of a pointer to a value to a `dyn Reflect` of its type
+/// ([`ReflectFromPtr::raw_pointer_cast`](bevy::reflect::ReflectFromPtr::raw_pointer_cast)).
+pub(crate) type Cast = fn(*mut ()) -> *mut dyn Reflect;
+
+/// What the constructor of a class of live values carries, for scripts to
+/// pass Rust the class: its type, and, once `world.component(name)` has made
+/// it a component's class ([`Classes::component`]), the cast of its type.
+pub(crate) struct ClassType {
+    pub(crate) info: &'static TypeInfo,
+    pub(crate) cast: Cell<Option<Cast>>,
+}
+
+const NO_RESOURCE: Error = Error::TypeError(Cow::Borrowed("the resource isn't in the world"));
+const NO_ENTITY: Error = Error::TypeError(Cow::Borrowed("the entity doesn't exist"));
+const NO_COMPONENT: Error =
+    Error::TypeError(Cow::Borrowed("the entity doesn't have the component"));
+const IMMUTABLE: Error = Error::TypeError(Cow::Borrowed("the component is immutable"));
 
 /// The Rust value of a reflected type's host objects: a copy ([`Reflected`])
-/// or a resource's handle ([`ResourceRef`]). Each has classes of its own, as
-/// a class's members are for one Rust type, which keeps a copy's reads free
-/// of a handle's.
+/// or a live value ([`Live`]). Each has classes of its own, as a class's
+/// members are for one Rust type, which keeps a copy's reads free of a live
+/// value's.
 trait Source: Sized + 'static {
     /// The classes of the host objects that hold `Self`, in `classes`.
     fn classes(classes: &Classes) -> &RefCell<TypeIdHashMap<Rc<Class>>>;
@@ -93,6 +121,21 @@ trait Source: Sized + 'static {
     fn setters(members: &mut Members<Self>, info: &'static StructInfo) {
         let _ = (members, info);
     }
+
+    /// Has the class's constructor carry what scripts pass Rust it for, if
+    /// anything.
+    fn class_data(members: &mut Members<Self>, info: &'static TypeInfo) {
+        let _ = (members, info);
+    }
+
+    /// The field `index` of the struct, `field`, as a JavaScript value.
+    fn field_to_js<'s>(
+        &self,
+        cx: &mut Scope<'s, '_>,
+        classes: &Rc<Classes>,
+        index: usize,
+        field: &dyn PartialReflect,
+    ) -> Result<Value<'s>, Exception<'s>>;
 }
 
 /// A [`Source`] whose value scripts can change.
@@ -118,34 +161,50 @@ impl Source for Reflected {
             this.0.reflect_partial_eq(&*other.0).unwrap_or(false)
         });
     }
+
+    /// A copy of the field, as [`to_js`] converts it.
+    fn field_to_js<'s>(
+        &self,
+        cx: &mut Scope<'s, '_>,
+        classes: &Rc<Classes>,
+        _: usize,
+        field: &dyn PartialReflect,
+    ) -> Result<Value<'s>, Exception<'s>> {
+        to_js(cx, classes, field)
+    }
 }
 
-impl Source for ResourceRef {
+impl Source for Live {
     fn classes(classes: &Classes) -> &RefCell<TypeIdHashMap<Rc<Class>>> {
-        &classes.resources
+        &classes.live
     }
 
     fn with<R>(&self, f: impl FnOnce(&dyn PartialReflect) -> R) -> Result<R, Error> {
-        self.world
-            .with(|world| {
-                let ptr = world
-                    .get_resource_by_id(self.ty.id)
-                    .ok_or(Error::TypeError(Cow::Borrowed(
-                        "the resource isn't in the world",
-                    )))?;
-                // SAFETY: `cast` is for the resource's type ([`Classes::resource`]).
-                let value = unsafe { &*(self.ty.cast)(ptr.as_ptr().cast_mut().cast()) };
-                Ok(f(value.as_partial_reflect()))
-            })
-            .map_err(Error::from)?
+        self.world.with(|world| {
+            let ptr = match self.root.entity {
+                None => world.get_resource_by_id(self.root.id).ok_or(NO_RESOURCE)?,
+                Some(entity) => world
+                    .get_entity(entity)
+                    .map_err(|_| NO_ENTITY)?
+                    .get_by_id(self.root.id)
+                    .map_err(|_| NO_COMPONENT)?,
+            };
+            // SAFETY: `cast` is for the root's type ([`Classes::live`]).
+            let root = unsafe { &*(self.root.cast)(ptr.as_ptr().cast_mut().cast()) };
+            let mut value = root.as_partial_reflect();
+            for &index in &self.path {
+                value = struct_field(value, index.into()).ok_or(MISSING_FIELD)?;
+            }
+            Ok(f(value))
+        })?
     }
 
-    /// A typed setter for a field of a boolean or a number. Any other field's
-    /// setter converts the value assigned: a string to a `String`, `Cow<str>`
-    /// or `char`, a BigInt to an `i64` or `u64`, and a reflected copy of the
-    /// field's type to itself; and throws a `TypeError` for any other value,
-    /// or a `RangeError` for a BigInt out of the type's range.
-    fn setters(members: &mut Members<ResourceRef>, info: &'static StructInfo) {
+    /// A typed setter for a field of a boolean, a number or an entity. Any
+    /// other field's setter converts the value assigned: a string to a
+    /// `String`, `Cow<str>` or `char`, and a reflected value of the field's
+    /// type, a copy or a live one, to itself; and throws a `TypeError` for any
+    /// other value.
+    fn setters(members: &mut Members<Live>, info: &'static StructInfo) {
         for (index, field) in info.iter().enumerate() {
             let (name, ty) = (field.name(), field.type_id());
             /// A typed setter, which converts the `$js` assigned to a field of
@@ -154,7 +213,7 @@ impl Source for ResourceRef {
             macro_rules! typed {
                 ($($field:ty => $js:ty: |$value:ident| $convert:expr),* $(,)?) => {$(
                     if ty == TypeId::of::<$field>() {
-                        members.setter(name, move |this: &ResourceRef, $value: $js| -> Result<(), Error> {
+                        members.setter(name, move |this: &Live, $value: $js| -> Result<(), Error> {
                             let value: $field = $convert?;
                             with_field_mut(this, index, |field| {
                                 field.try_downcast_mut::<$field>().map(|field| *field = value)
@@ -181,7 +240,7 @@ impl Source for ResourceRef {
                 isize => f64: |value| number_to_integer(value),
                 usize => f64: |value| number_to_integer(value),
             }
-            members.js_setter(name, move |this: &ResourceRef, cx, value| {
+            members.js_setter(name, move |this: &Live, cx, value| {
                 /// Applies `$value`, of the field's type, to the field.
                 macro_rules! apply {
                     ($value:expr) => {
@@ -214,73 +273,136 @@ impl Source for ResourceRef {
                         }
                     },
                 }
-                match value.as_host::<Reflected>(cx) {
-                    Some(value)
-                        if value.0.get_represented_type_info().map(TypeInfo::type_id)
-                            == Some(ty) =>
-                    {
-                        apply!(&*value.0)
-                    }
-                    _ => Err(cx.type_error("not a value of the field's type")),
+                let copied;
+                let value: &dyn PartialReflect = if let Some(value) = value.as_host::<Reflected>(cx)
+                {
+                    &*value.0
+                } else if let Some(value) = value.as_host::<Live>(cx) {
+                    // Copied first, as applying it while reading it would
+                    // borrow the world twice.
+                    copied = value
+                        .with(copy)
+                        .map_err(|error| error.to_exception(cx))?
+                        .map_err(|message| cx.type_error(&message))?;
+                    &*copied
+                } else {
+                    return Err(cx.type_error("not a value of the field's type"));
+                };
+                if value.get_represented_type_info().map(TypeInfo::type_id) != Some(ty) {
+                    return Err(cx.type_error("not a value of the field's type"));
                 }
+                apply!(value)
             });
         }
     }
 
-    fn equals(members: &mut Members<ResourceRef>) {
-        members.js_method("equals", |this: &ResourceRef, cx, mut args| {
+    fn equals(members: &mut Members<Live>) {
+        members.js_method("equals", |this: &Live, cx, mut args| {
             let other = args.next();
             let copied;
-            let other: &dyn PartialReflect = if let Some(other) =
-                other.and_then(|other| other.as_host::<Reflected>(cx))
-            {
-                &*other.0
-            } else if let Some(other) = other.and_then(|other| other.as_host::<ResourceRef>(cx)) {
-                // Copied first, as reading both resources at once would
-                // borrow the world twice.
-                copied = other
-                    .with(copy)
-                    .map_err(|error| error.to_exception(cx))?
-                    .map_err(|message| cx.type_error(&message))?;
-                &*copied
-            } else {
-                return Err(cx.type_error("argument 1 isn't a reflected value"));
-            };
+            let other: &dyn PartialReflect =
+                if let Some(other) = other.and_then(|other| other.as_host::<Reflected>(cx)) {
+                    &*other.0
+                } else if let Some(other) = other.and_then(|other| other.as_host::<Live>(cx)) {
+                    // Copied first, as reading both at once would borrow the
+                    // world twice.
+                    copied = other
+                        .with(copy)
+                        .map_err(|error| error.to_exception(cx))?
+                        .map_err(|message| cx.type_error(&message))?;
+                    &*copied
+                } else {
+                    return Err(cx.type_error("argument 1 isn't a reflected value"));
+                };
             let equal = this
                 .with(|this| this.reflect_partial_eq(other))
                 .map_err(|error| error.to_exception(cx))?;
             Ok(cx.boolean(equal.unwrap_or(false)))
         });
     }
-}
 
-impl SourceMut for ResourceRef {
-    fn with_mut<R>(&self, f: impl FnOnce(&mut dyn PartialReflect) -> R) -> Result<R, Error> {
-        self.world
-            .with(|world| {
-                let resource = world
-                    .get_resource_mut_by_id(self.ty.id)
-                    .ok_or(Error::TypeError(Cow::Borrowed(
-                        "the resource isn't in the world",
-                    )))?;
-                let ptr = resource.into_inner();
-                // SAFETY: `cast` is for the resource's type ([`Classes::resource`]).
-                let value = unsafe { &mut *(self.ty.cast)(ptr.as_ptr().cast()) };
-                Ok(f(value.as_partial_reflect_mut()))
-            })
-            .map_err(Error::from)?
+    fn class_data(members: &mut Members<Live>, info: &'static TypeInfo) {
+        members.class_data(ClassType {
+            info,
+            cast: Cell::new(None),
+        });
+    }
+
+    /// The field as JavaScript's own value if it's a primitive ([`primitive`]),
+    /// or else a live value of the field, at the end of this one's path.
+    fn field_to_js<'s>(
+        &self,
+        cx: &mut Scope<'s, '_>,
+        classes: &Rc<Classes>,
+        index: usize,
+        field: &dyn PartialReflect,
+    ) -> Result<Value<'s>, Exception<'s>> {
+        let ty = match primitive(cx, field) {
+            Ok(value) => return value,
+            Err(ty) => ty,
+        };
+        let class = classes.get::<Live>(cx, ty, || field.get_represented_type_info())?;
+        let Ok(index) = u16::try_from(index) else {
+            return Err(cx.range_error("the struct has too many fields"));
+        };
+        let path = self.path.iter().copied().chain([index]).collect();
+        let live = Live {
+            world: self.world.clone(),
+            root: self.root,
+            path,
+        };
+        Ok(cx.instance(&class, live))
     }
 }
 
-/// The classes of reflected values, and of resources' handles, by their
-/// types, each made the first time an object of it is made, in the runtime of
-/// the scope that makes it. One runtime's, as a class can be used only in the
+impl SourceMut for Live {
+    fn with_mut<R>(&self, f: impl FnOnce(&mut dyn PartialReflect) -> R) -> Result<R, Error> {
+        self.world.with(|world| {
+            let resource = match self.root.entity {
+                None => world
+                    .get_resource_mut_by_id(self.root.id)
+                    .ok_or(NO_RESOURCE)?,
+                Some(entity) => {
+                    let mutable = world
+                        .components()
+                        .get_info(self.root.id)
+                        .is_none_or(|info| info.mutable());
+                    if !mutable {
+                        return Err(IMMUTABLE);
+                    }
+                    world
+                        .get_entity_mut(entity)
+                        .map_err(|_| NO_ENTITY)?
+                        .into_mut_by_id(self.root.id)
+                        .map_err(|_| NO_COMPONENT)?
+                }
+            };
+            let ptr = resource.into_inner();
+            // SAFETY: `cast` is for the root's type ([`Classes::live`]).
+            let root = unsafe { &mut *(self.root.cast)(ptr.as_ptr().cast()) };
+            let mut value = root.as_partial_reflect_mut();
+            for &index in &self.path {
+                value = match value.reflect_mut() {
+                    ReflectMut::Struct(value) => {
+                        value.field_at_mut(index.into()).ok_or(MISSING_FIELD)?
+                    }
+                    _ => return Err(MISSING_FIELD),
+                };
+            }
+            Ok(f(value))
+        })?
+    }
+}
+
+/// The classes of reflected values, copies and live ones, by their types,
+/// each made the first time an object of it is made, in the runtime of the
+/// scope that makes it. One runtime's, as a class can be used only in the
 /// runtime that made it. A type's `TypeId` is a hash already, so the maps
 /// don't hash it again.
 #[derive(Default)]
 pub(crate) struct Classes {
     copies: RefCell<TypeIdHashMap<Rc<Class>>>,
-    resources: RefCell<TypeIdHashMap<Rc<Class>>>,
+    live: RefCell<TypeIdHashMap<Rc<Class>>>,
 }
 
 impl Classes {
@@ -303,22 +425,50 @@ impl Classes {
         Ok(class)
     }
 
-    /// A resource's handle, a [`ResourceRef`] of a class of its type, which
-    /// reads it from `world` each time.
+    /// A live value of `root`, a resource or a component of the type `info`
+    /// describes, of the class of its type, which reads it from `world` each
+    /// time.
     ///
     /// # Safety
     ///
-    /// `ty.cast` must be for the type of the resource `ty.id` identifies, in
-    /// any world `world` holds.
-    pub(crate) unsafe fn resource<'s>(
+    /// `root.cast` must be for the type of the resource or component
+    /// `root.id` identifies, in any world `world` holds.
+    pub(crate) unsafe fn live<'s>(
         self: &Rc<Self>,
         cx: &mut Scope<'s, '_>,
         world: Rc<Scoped<World>>,
-        ty: ResourceType,
+        root: Root,
+        info: &'static TypeInfo,
     ) -> Result<Value<'s>, Exception<'s>> {
-        let info = ty.info;
-        let class = self.get::<ResourceRef>(cx, info.type_id(), || Some(info))?;
-        Ok(cx.instance(&class, ResourceRef { world, ty }))
+        let class = self.get::<Live>(cx, info.type_id(), || Some(info))?;
+        let live = Live {
+            world,
+            root,
+            path: Box::new([]),
+        };
+        Ok(cx.instance(&class, live))
+    }
+
+    /// The class of the component of the type `info` describes, as scripts see
+    /// it: the constructor of the class of its live values, which carries its
+    /// type and `cast` ([`ClassType`]).
+    ///
+    /// # Safety
+    ///
+    /// `cast` must be for the type `info` describes.
+    pub(crate) unsafe fn component<'s>(
+        self: &Rc<Self>,
+        cx: &mut Scope<'s, '_>,
+        info: &'static TypeInfo,
+        cast: Cast,
+    ) -> Result<Value<'s>, Exception<'s>> {
+        let class = self.get::<Live>(cx, info.type_id(), || Some(info))?;
+        let constructor = class.constructor(cx);
+        let ty = constructor
+            .as_class_data::<ClassType>(cx)
+            .expect("a class of live values carries its type");
+        ty.cast.set(Some(cast));
+        Ok(constructor)
     }
 
     /// A new class of the type `info` describes, of host objects that hold
@@ -334,6 +484,7 @@ impl Classes {
                 }
             });
             S::equals(members);
+            S::class_data(members, info);
             if let TypeInfo::Struct(info) = info {
                 for (index, field) in info.iter().enumerate() {
                     self.field(members, field.name(), field.type_id(), index);
@@ -390,8 +541,9 @@ impl Classes {
         }
         let classes = self.clone();
         members.js_getter(name, move |this: &S, cx| {
-            let field = this
-                .with(|value| struct_field(value, index).map(|field| to_js(cx, &classes, field)));
+            let field = this.with(|value| {
+                struct_field(value, index).map(|field| this.field_to_js(cx, &classes, index, field))
+            });
             match field {
                 Ok(Some(field)) => field,
                 Ok(None) => Err(MISSING_FIELD.to_exception(cx)),
@@ -470,60 +622,71 @@ pub(crate) fn to_js<'s>(
     classes: &Rc<Classes>,
     value: &dyn PartialReflect,
 ) -> Result<Value<'s>, Exception<'s>> {
-    // The value's type: its own, if it's a `Reflect`, as all but dynamic
-    // values are, which may be a primitive's; or else the type it represents.
-    let ty = match value.try_as_reflect() {
-        Some(value) => {
-            let value: &dyn Any = value;
-            let ty = value.type_id();
-            // A primitive becomes JavaScript's own. Comparing `ty` with each
-            // primitive's, rather than downcasting `value` to each, calls
-            // through the value's vtable once.
-            /// Converts `$value`, a `&$type`, with `$convert`, if `ty` is `$type`.
-            macro_rules! convert {
-                ($($type:ty => |$value:ident| $convert:expr),* $(,)?) => {$(
-                    if ty == TypeId::of::<$type>() {
-                        let $value = value.downcast_ref::<$type>().expect("`ty` is its type");
-                        return $convert;
-                    }
-                )*};
-            }
-            convert! {
-                bool => |value| Ok(cx.boolean(*value)),
-                f32 => |value| Ok(cx.number(f64::from(*value))),
-                f64 => |value| Ok(cx.number(*value)),
-                i8 => |value| Ok(cx.number(f64::from(*value))),
-                i16 => |value| Ok(cx.number(f64::from(*value))),
-                i32 => |value| Ok(cx.number(f64::from(*value))),
-                u8 => |value| Ok(cx.number(f64::from(*value))),
-                u16 => |value| Ok(cx.number(f64::from(*value))),
-                u32 => |value| Ok(cx.number(f64::from(*value))),
-                i64 => |value| Ok(cx.bigint_i64(*value)),
-                u64 => |value| Ok(cx.bigint_u64(*value)),
-                Entity => |value| Ok(cx.bigint_u64(value.to_bits())),
-                isize => |value| match isize_to_number(*value) {
-                    Ok(value) => Ok(cx.number(value)),
-                    Err(error) => Err(cx.range_error(&error)),
-                },
-                usize => |value| match usize_to_number(*value) {
-                    Ok(value) => Ok(cx.number(value)),
-                    Err(error) => Err(cx.range_error(&error)),
-                },
-                String => |value| cx.string(value),
-                &'static str => |value| cx.string(value),
-                Cow<'static, str> => |value| cx.string(value),
-                char => |value| cx.string(value.encode_utf8(&mut [0; 4])),
-            }
-            ty
-        }
-        None => match value.get_represented_type_info() {
-            Some(info) => info.type_id(),
-            None => return Err(cx.type_error("no type information available")),
-        },
+    let ty = match primitive(cx, value) {
+        Ok(value) => return value,
+        Err(ty) => ty,
     };
     let class = classes.get::<Reflected>(cx, ty, || value.get_represented_type_info())?;
     let copy = copy(value).map_err(|message| cx.type_error(&message))?;
     Ok(cx.instance(&class, Reflected(copy)))
+}
+
+/// `value` as JavaScript's own value (`Ok`), if it's a boolean, a number, a
+/// string or an entity, or what converting it throws, as for a size that
+/// isn't a safe integer, or a value with no type information; or else its
+/// type (`Err`).
+fn primitive<'s>(
+    cx: &mut Scope<'s, '_>,
+    value: &dyn PartialReflect,
+) -> Result<Result<Value<'s>, Exception<'s>>, TypeId> {
+    // The value's type: its own, if it's a `Reflect`, as all but dynamic
+    // values are; or else the type it represents, which isn't a primitive's.
+    let Some(value) = value.try_as_reflect() else {
+        return match value.get_represented_type_info() {
+            Some(info) => Err(info.type_id()),
+            None => Ok(Err(cx.type_error("no type information available"))),
+        };
+    };
+    let value: &dyn Any = value;
+    let ty = value.type_id();
+    // Comparing `ty` with each primitive's, rather than downcasting `value` to
+    // each, calls through the value's vtable once.
+    /// Converts `$value`, a `&$type`, with `$convert`, if `ty` is `$type`.
+    macro_rules! convert {
+        ($($type:ty => |$value:ident| $convert:expr),* $(,)?) => {$(
+            if ty == TypeId::of::<$type>() {
+                let $value = value.downcast_ref::<$type>().expect("`ty` is its type");
+                return Ok($convert);
+            }
+        )*};
+    }
+    convert! {
+        bool => |value| Ok(cx.boolean(*value)),
+        f32 => |value| Ok(cx.number(f64::from(*value))),
+        f64 => |value| Ok(cx.number(*value)),
+        i8 => |value| Ok(cx.number(f64::from(*value))),
+        i16 => |value| Ok(cx.number(f64::from(*value))),
+        i32 => |value| Ok(cx.number(f64::from(*value))),
+        u8 => |value| Ok(cx.number(f64::from(*value))),
+        u16 => |value| Ok(cx.number(f64::from(*value))),
+        u32 => |value| Ok(cx.number(f64::from(*value))),
+        i64 => |value| Ok(cx.bigint_i64(*value)),
+        u64 => |value| Ok(cx.bigint_u64(*value)),
+        Entity => |value| Ok(cx.bigint_u64(value.to_bits())),
+        isize => |value| match isize_to_number(*value) {
+            Ok(value) => Ok(cx.number(value)),
+            Err(error) => Err(cx.range_error(&error)),
+        },
+        usize => |value| match usize_to_number(*value) {
+            Ok(value) => Ok(cx.number(value)),
+            Err(error) => Err(cx.range_error(&error)),
+        },
+        String => |value| cx.string(value),
+        &'static str => |value| cx.string(value),
+        Cow<'static, str> => |value| cx.string(value),
+        char => |value| cx.string(value.encode_utf8(&mut [0; 4])),
+    }
+    Err(ty)
 }
 
 /// JavaScript's `Number.MAX_SAFE_INTEGER`, the largest integer that a number

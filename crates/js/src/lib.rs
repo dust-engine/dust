@@ -692,6 +692,183 @@ mod tests {
         );
     }
 
+    #[derive(Reflect, Clone, Copy, PartialEq, Debug)]
+    struct Point {
+        x: f32,
+        y: f32,
+    }
+
+    #[derive(Component, Reflect)]
+    #[reflect(Component)]
+    struct Body {
+        position: Point,
+        mass: f32,
+        tag: String,
+    }
+
+    #[derive(Component, Reflect)]
+    #[reflect(Component)]
+    #[component(immutable)]
+    struct Frozen {
+        level: u32,
+    }
+
+    #[derive(Component, Reflect)]
+    struct Unreflected;
+
+    /// Bits of `entity`, as a script writes the BigInt.
+    fn bigint(entity: Entity) -> String {
+        format!("{}n", entity.to_bits())
+    }
+
+    /// A component's class gets its live values, which read and change it,
+    /// and its nested fields, in the world; and tells whether an entity has
+    /// one, and removes it.
+    #[test]
+    fn scripts_use_components() {
+        let mut app = App::new();
+        app.add_plugins(JsPlugin)
+            .register_type::<Body>()
+            .register_type::<Frozen>()
+            .register_type::<Unreflected>();
+        let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
+        let body = |x, tag: &str| Body {
+            position: Point { x, y: 0.0 },
+            mass: 2.0,
+            tag: tag.to_owned(),
+        };
+        let first = world.spawn(body(1.0, "first")).id();
+        let second = world.spawn(body(9.0, "second")).id();
+        let empty = world.spawn_empty().id();
+        let frozen = world.spawn(Frozen { level: 1 }).id();
+        let eval = eval_console_command;
+        eval(
+            world,
+            &format!(
+                "var Body = world.component('Body'); var Frozen = world.component('Frozen'); \
+                 var e = {}, f = {}, empty = {}; var b = world.get(e, Body)",
+                bigint(first),
+                bigint(frozen),
+                bigint(empty)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            eval(
+                world,
+                "[typeof Body, Body.name, Body === world.component('Body'), b instanceof Body, \
+                 b.mass, b.position.x, b.tag].join()"
+            )
+            .unwrap(),
+            "function,Body,true,true,2,1,first"
+        );
+        assert_eq!(
+            eval(
+                world,
+                "[world.has(e, Body), world.has(empty, Body), world.get(empty, Body)].join()"
+            )
+            .unwrap(),
+            "true,false,"
+        );
+
+        // Live: reads see Rust's changes, and writes, also through a kept
+        // nested value, change the component and mark it changed.
+        world.get_mut::<Body>(first).unwrap().position.x = 3.0;
+        assert_eq!(eval(world, "b.position.x").unwrap(), "3");
+        world.clear_trackers();
+        eval(
+            world,
+            "var p = b.position; b.position.x = 5; p.y = 7; b.mass = 4; b.tag = 'moved'",
+        )
+        .unwrap();
+        let changed = world.entity(first).get_ref::<Body>().unwrap();
+        assert!(changed.is_changed());
+        assert_eq!(
+            (changed.position, changed.mass, changed.tag.as_str()),
+            (Point { x: 5.0, y: 7.0 }, 4.0, "moved")
+        );
+        assert!(!world.entity(second).get_ref::<Body>().unwrap().is_changed());
+
+        // A struct field takes a copy or a live value of its type.
+        eval(
+            world,
+            &format!("b.position = world.get({}, Body).position", bigint(second)),
+        )
+        .unwrap();
+        assert_eq!(
+            world.get::<Body>(first).unwrap().position,
+            Point { x: 9.0, y: 0.0 }
+        );
+        assert_eq!(
+            first_line(eval(world, "b.position = b")),
+            "TypeError: not a value of the field's type"
+        );
+        assert_eq!(
+            eval(world, "b.position.equals(world.get(e, Body).position)").unwrap(),
+            "true"
+        );
+
+        // From optimized code.
+        let hot = "(function () { let sum = 0; for (let i = 0; i < 100000; i++) { \
+                   b.position.y = i; sum += b.position.y + b.mass; } return sum; })()";
+        assert_eq!(eval(world, hot).unwrap(), "5000350000");
+
+        // Immutable components read, but don't change.
+        assert_eq!(eval(world, "world.get(f, Frozen).level").unwrap(), "1");
+        assert_eq!(
+            first_line(eval(world, "world.get(f, Frozen).level = 2")),
+            "TypeError: the component is immutable"
+        );
+
+        for (source, thrown) in [
+            (
+                "world.component('Unreflected')",
+                "Unreflected isn't reflected as a component (#[reflect(Component)])",
+            ),
+            (
+                "world.component('Nothing')",
+                "no type named Nothing is registered",
+            ),
+            ("world.get(1, Body)", "argument 1 isn't a BigInt"),
+            (
+                "world.get(e, 'Body')",
+                "argument 2 isn't a component's class, as world.component(name) returns",
+            ),
+            (
+                "world.get(e, Object.getPrototypeOf(b.position).constructor)",
+                "argument 2 isn't a component's class, as world.component(name) returns",
+            ),
+            ("new Body()", "Illegal constructor"),
+        ] {
+            assert_eq!(
+                first_line(eval(world, source)),
+                format!("TypeError: {thrown}"),
+                "{source}"
+            );
+        }
+
+        // Removed, and despawned.
+        assert_eq!(
+            eval(
+                world,
+                "[world.remove(e, Body), world.remove(e, Body), world.has(e, Body)].join()"
+            )
+            .unwrap(),
+            "true,false,false"
+        );
+        assert!(world.get::<Body>(first).is_none());
+        let missing = "TypeError: the entity doesn't have the component";
+        assert_eq!(first_line(eval(world, "b.mass")), missing);
+        assert_eq!(first_line(eval(world, "p.x = 1")), missing);
+        world.despawn(first);
+        assert_eq!(
+            first_line(eval(world, "b.mass")),
+            "TypeError: the entity doesn't exist"
+        );
+        assert_eq!(eval(world, "world.get(e, Body)").unwrap(), "null");
+    }
+
     /// The runtime keeps the classes of reflected values: the entities of
     /// later calls are of the same class.
     #[test]

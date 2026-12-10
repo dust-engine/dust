@@ -32,19 +32,46 @@ struct Sample {
     x: f32,
 }
 
+/// The component the component benchmarks read, of the entity `m`.
+#[derive(Component, Reflect)]
+#[reflect(Component)]
+struct Moving {
+    speed: f32,
+    position: Point,
+}
+
+#[derive(Reflect)]
+struct Point {
+    x: f32,
+    y: f32,
+}
+
 /// Times `expression`, read `READS` times an iteration, in a console of its
-/// own, whose world has `ENTITIES` entities and a `Sample`, after the line
-/// `setup` runs.
+/// own, whose world has `ENTITIES` entities, a `Sample`, and `m`, an entity
+/// with a `Moving`, whose class is `Moving`, after the line `setup` runs.
 fn bench(b: &mut Bencher, setup: &str, expression: &str) {
     let mut app = App::new();
-    app.add_plugins(JsPlugin).register_type::<Sample>();
+    app.add_plugins(JsPlugin)
+        .register_type::<Sample>()
+        .register_type::<Moving>();
     let world = app.world_mut();
     world.insert_resource(Sample { x: 1.5 });
+    let moving = world
+        .spawn(Moving {
+            speed: 2.0,
+            position: Point { x: 1.0, y: 0.0 },
+        })
+        .id();
     let existing = world.query::<Entity>().iter(world).count() as u32;
     for _ in existing..ENTITIES {
         world.spawn_empty();
     }
     with_console(world, |runtime, _| runtime.attach_console());
+    let moving = format!(
+        "var m = {}n; var Moving = world.component('Moving')",
+        moving.to_bits()
+    );
+    eval_console_command(world, &moving).unwrap();
     eval_console_command(world, setup).unwrap();
     let define = format!(
         "globalThis.read = function () {{ let sum = 0; \
@@ -74,8 +101,6 @@ fn entity_count(b: &mut Bencher) {
 fn contains(b: &mut Bencher) {
     bench(b, ENTITY, "world.contains(e)");
 }
-
-
 
 /// Despawning an entity that isn't there: the call, and Bevy's lookup.
 #[bench]
@@ -111,4 +136,37 @@ fn resource_set(b: &mut Bencher) {
 #[bench]
 fn resource_lookup(b: &mut Bencher) {
     bench(b, "", "world.resource('Sample').x");
+}
+
+/// The line that makes `c`, `m`'s `Moving`, for the benchmarks that read it.
+const COMPONENT: &str = "var c = world.get(m, Moving)";
+
+/// A typed field of a component's live value.
+#[bench]
+fn component_field(b: &mut Bencher) {
+    bench(b, COMPONENT, "c.speed");
+}
+
+/// A typed setter of a component's live value.
+#[bench]
+fn component_set(b: &mut Bencher) {
+    bench(b, COMPONENT, "(c.speed = i)");
+}
+
+/// Getting a component's live value, and reading a field.
+#[bench]
+fn component_get(b: &mut Bencher) {
+    bench(b, "", "world.get(m, Moving).speed");
+}
+
+/// A field of a struct field: a live value of the struct each read.
+#[bench]
+fn nested_field(b: &mut Bencher) {
+    bench(b, COMPONENT, "c.position.x");
+}
+
+/// A field of a kept live value of a struct field, a path of one field.
+#[bench]
+fn kept_nested_field(b: &mut Bencher) {
+    bench(b, "var p = world.get(m, Moving).position", "p.x");
 }
