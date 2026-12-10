@@ -635,6 +635,10 @@ pub(crate) fn to_js<'s>(
 /// string or an entity, or what converting it throws, as for a size that
 /// isn't a safe integer, or a value with no type information; or else its
 /// type (`Err`).
+///
+/// Inlined, as called it returns its nested `Result` through memory, which
+/// made a string field's read slower.
+#[inline(always)]
 fn primitive<'s>(
     cx: &mut Scope<'s, '_>,
     value: &dyn PartialReflect,

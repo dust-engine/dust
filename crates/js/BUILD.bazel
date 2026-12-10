@@ -19,6 +19,17 @@ rust_library(
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + ["//crates/v8:dust_v8"],
     rustc_env_files = [":cargo_toml_env_vars"],
+    # One codegen unit in optimized builds, as Cargo.toml's release profile has,
+    # which says why.
+    rustc_flags = select({
+        ":opt": ["-Ccodegen-units=1"],
+        "//conditions:default": [],
+    }),
+)
+
+config_setting(
+    name = "opt",
+    values = {"compilation_mode": "opt"},
 )
 
 rust_test(
@@ -33,7 +44,9 @@ rust_test(
 rust_test(
     name = "world_bench",
     srcs = ["benches/world.rs"],
+    compile_data = ["Cargo.toml"],
     edition = "2024",
+    rustc_env_files = [":cargo_toml_env_vars"],
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + [":dust_js", "//crates/v8:dust_v8"],
 )
