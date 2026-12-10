@@ -12,6 +12,12 @@ macos_application(
     },
     bundle_id = "rs.dust.viewer",
     bundle_name = "Dust",
+    # The hardened runtime, which notarization requires. V8 compiles JavaScript into
+    # `MAP_JIT` memory, which the hardened runtime allows only with `allow-jit`. The bundle
+    # is signed ad hoc, with no Team ID, so library validation would refuse its own dylibs:
+    # `disable-library-validation` stays until it's signed with a Developer ID.
+    codesignopts = ["--options=runtime"],
+    entitlements = "Dust.entitlements",
     infoplists = ["Info.plist"],
     minimum_os_version = "26.0",
     minimum_deployment_os_version = "26.0",
