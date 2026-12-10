@@ -258,6 +258,13 @@ impl<T: 'static> Members<T> {
         self.list.members.push(member);
     }
 
+    /// Has the class's constructor ([`Class::constructor`]) carry `data`,
+    /// which [`Value::as_class_data`] reads from it, as when a script passes
+    /// the class to Rust. The class keeps it alive for as long as its runtime.
+    pub fn class_data<D: 'static>(&mut self, data: D) {
+        self.list.class_data = Some(Box::new(data));
+    }
+
     /// A method named `name`, which calls `method` with the arguments it's
     /// called with, and returns what it returns, or throws what it throws.
     pub fn js_method<F>(&mut self, name: &str, method: F)
@@ -302,9 +309,12 @@ pub trait Method<T, A>: sealed::Method<T, A> {}
 impl<T, A, F: sealed::Method<T, A>> Method<T, A> for F {}
 
 /// An argument type of a member with a fast callback: `bool`, `i32`, `u32`,
-/// `f32` or `f64`. A script's argument is converted to it by JavaScript's
+/// `f32` or `f64`, to which a script's argument is converted by JavaScript's
 /// `ToBoolean`, `ToInt32` (as `x | 0` does), `ToUint32` (as `x >>> 0` does)
-/// or `ToNumber`, which can run the script's code, such as its `valueOf`.
+/// or `ToNumber`, which can run the script's code, such as its `valueOf`; or
+/// `i64` or `u64`, which take a BigInt, wrapped to 64 bits as
+/// `BigInt.asIntN(64, x)` and `BigInt.asUintN(64, x)` do, and throw a
+/// `TypeError` for any other value.
 pub trait Primitive: sealed::Primitive {}
 
 /// The result type of a member with a fast callback: a [`Primitive`]; `i64`
@@ -346,6 +356,12 @@ impl Error {
             index + 1
         );
         Error::TypeError(message.into())
+    }
+
+    /// What a member throws for its argument `index` (from 0) that isn't a
+    /// BigInt, which it takes as an `i64` or `u64`.
+    fn not_a_bigint(index: usize) -> Error {
+        Error::TypeError(format!("argument {} isn't a BigInt", index + 1).into())
     }
 
     /// The JavaScript error object to throw.
@@ -491,6 +507,46 @@ macro_rules! bigint {
 bigint! {
     i64: Int64, bigint_i64;
     u64: Uint64, bigint_u64;
+}
+
+/// Implements [`Primitive`] for 64-bit integers, given the `v8::BigInt` method
+/// that reads one, wrapped to 64 bits, as V8 converts a fast call's argument.
+macro_rules! bigint_argument {
+    ($($type:ty: $read:ident;)*) => {$(
+        impl Primitive for $type {}
+
+        impl sealed::Primitive for $type {}
+
+        impl Argument for $type {
+            type Param<'a> = $type;
+            type Fast<'a> = $type;
+            const TYPE: CTypeInfo = <$type as sealed::Output>::TYPE;
+
+            fn from_slow<'s>(
+                cx: &mut Scope<'s, '_>,
+                value: v8::Local<'s, v8::Value>,
+                index: usize,
+            ) -> Option<$type> {
+                match v8::Local::<v8::BigInt>::try_from(value) {
+                    Ok(bigint) => Some(bigint.$read().0),
+                    Err(_) => {
+                        Error::not_a_bigint(index).throw(cx);
+                        None
+                    }
+                }
+            }
+
+            #[inline]
+            unsafe fn from_fast(_: &mut FastApiCallbackOptions, value: $type) -> Option<$type> {
+                Some(value)
+            }
+        }
+    )*};
+}
+
+bigint_argument! {
+    i64: i64_value;
+    u64: u64_value;
 }
 
 /// Implements [`Primitive`] for each type, given its name in V8's fast call
@@ -835,10 +891,31 @@ impl<F: 'static> Closure for F {
     }
 }
 
-/// A class's members, as [`Members`] collects them.
+/// A class's members, as [`Members`] collects them, and the data of its
+/// constructor.
 #[derive(Default)]
 struct MemberList {
     members: Vec<Member>,
+    class_data: Option<Box<dyn ClassData>>,
+}
+
+/// A class's data ([`Members::class_data`]), until the class is made, which
+/// makes an object to wrap it.
+trait ClassData {
+    /// An object made to wrap the data.
+    fn into_object<'s>(
+        self: Box<Self>,
+        scope: &mut v8::PinScope<'s, '_>,
+    ) -> v8::Local<'s, v8::Object>;
+}
+
+impl<D: 'static> ClassData for D {
+    fn into_object<'s>(
+        self: Box<Self>,
+        scope: &mut v8::PinScope<'s, '_>,
+    ) -> v8::Local<'s, v8::Object> {
+        JSWrappedObject::object(scope, *self)
+    }
 }
 
 impl Member {
@@ -887,6 +964,46 @@ pub struct Class {
     /// The type of its objects' Rust values, which its members and
     /// interceptors take.
     type_id: TypeId,
+    /// The object that wraps its constructor's data, if it has any.
+    data: Option<v8::Global<v8::Object>>,
+}
+
+impl Class {
+    /// The class's constructor in the scope's context: the function that
+    /// scripts see as the class, named for it, whose `prototype` its objects
+    /// inherit, so that `instanceof` tells them; the same function each time.
+    /// Calling it throws a `TypeError`, as scripts can't make host objects.
+    ///
+    /// Panics if another runtime, or one that's been dropped, made the class.
+    pub fn constructor<'s>(&self, cx: &mut Scope<'s, '_>) -> Value<'s> {
+        let scope = &mut cx.0;
+        let template = v8::Local::new(scope, &self.template);
+        // Making the context's function, the first time, only allocates,
+        // which doesn't fail: V8 aborts when it runs out of memory.
+        let function = template.get_function(scope).unwrap();
+        if let Some(data) = &self.data {
+            let key = class_data_key(scope);
+            let data = v8::Local::new(scope, data);
+            function.set_private(scope, key, data.into());
+        }
+        Value(function.into())
+    }
+}
+
+/// The private key under which a class's constructor holds the object that
+/// wraps its data, which scripts can't read or change.
+fn class_data_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
+    if let Some(key) = &scope.get_slot::<HostTemplates>().unwrap().class_data_key {
+        return v8::Local::new(scope, key);
+    }
+    let name = v8::String::new(scope, "dust_v8::class_data").unwrap();
+    let key = v8::Private::new(scope, Some(name));
+    let global = v8::Global::new(scope, key);
+    scope
+        .get_slot_mut::<HostTemplates>()
+        .unwrap()
+        .class_data_key = Some(global);
+    key
 }
 
 impl<'s> Scope<'s, '_> {
@@ -1085,6 +1202,7 @@ impl<'s> Scope<'s, '_> {
 
         let mut members = Members::new();
         declare(&mut members);
+        let data = self.class_data(&mut members.list);
         let class = self.template(name, members.list);
         let scope = &mut self.0;
         let instance = class.instance_template(scope);
@@ -1118,6 +1236,7 @@ impl<'s> Scope<'s, '_> {
         Class {
             template: v8::Global::new(scope, class),
             type_id: TypeId::of::<T>(),
+            data,
         }
     }
 
@@ -1130,11 +1249,21 @@ impl<'s> Scope<'s, '_> {
     ) -> Class {
         let mut members = Members::new();
         declare(&mut members);
+        let data = self.class_data(&mut members.list);
         let class = self.template(name, members.list);
         Class {
             template: v8::Global::new(&self.0, class),
             type_id: TypeId::of::<T>(),
+            data,
         }
+    }
+
+    /// The object that wraps the data of the class `members` declares, if it
+    /// has any.
+    fn class_data(&mut self, members: &mut MemberList) -> Option<v8::Global<v8::Object>> {
+        let scope = &mut self.0;
+        let object = members.class_data.take()?.into_object(scope);
+        Some(v8::Global::new(scope, object))
     }
 
     /// A class's template, named `name`, with `members`: its accessors, with
@@ -1282,6 +1411,19 @@ impl<'s> Value<'s> {
         // SAFETY: the scope keeps the value alive.
         unsafe { host_ref(&mut cx.0, self.0) }
     }
+
+    /// The data of the class whose constructor ([`Class::constructor`]) the
+    /// value is, if it's a `D` ([`Members::class_data`]), which stays alive
+    /// for as long as the scope.
+    pub fn as_class_data<D: 'static>(self, cx: &mut Scope<'s, '_>) -> Option<&'s D> {
+        let function = v8::Local::<v8::Function>::try_from(self.0).ok()?;
+        let scope = &mut cx.0;
+        let key = class_data_key(scope);
+        let data = function.get_private(scope, key)?;
+        // SAFETY: the function, which the scope keeps alive, keeps its data
+        // alive, as scripts can't change a private property.
+        unsafe { host_ref(scope, data) }
+    }
 }
 
 /// `value`'s Rust value, if it's a host object whose Rust value is a `T`.
@@ -1412,6 +1554,11 @@ impl<T: 'static> JSWrappedObject<T> {
         if Self::needs_no_storage() {
             return None;
         }
+        Some(Self::object(scope, closure))
+    }
+
+    /// An object made to wrap `value`.
+    fn object<'s>(scope: &mut v8::PinScope<'s, '_>, value: T) -> v8::Local<'s, v8::Object> {
         let templates = scope.get_slot::<HostTemplates>().unwrap();
         let template = match &templates.data {
             Some(template) => v8::Local::new(scope, template),
@@ -1427,9 +1574,9 @@ impl<T: 'static> JSWrappedObject<T> {
         };
         // Making an object of a template without properties only allocates,
         // which doesn't fail: V8 aborts when it runs out of memory.
-        let data = template.new_instance(scope).unwrap();
-        Self::wrap(scope, data, closure);
-        Some(data)
+        let object = template.new_instance(scope).unwrap();
+        Self::wrap(scope, object, value);
+        object
     }
 
     /// A function's or a member's closure, from its data: made from a
@@ -1499,9 +1646,12 @@ impl<'s> Scope<'s, '_> {
 /// members find them, each made the first time.
 #[derive(Default)]
 pub(crate) struct HostTemplates {
-    /// The template of functions' and members' data, objects that only wrap
-    /// their wrappables.
+    /// The template of functions', members' and classes' data, objects that
+    /// only wrap their wrappables.
     data: Option<v8::Global<v8::ObjectTemplate>>,
+    /// The key of the private property of a class's constructor that holds
+    /// its data ([`class_data_key`]).
+    class_data_key: Option<v8::Global<v8::Private>>,
 }
 
 /// Stops scripts from constructing this host object directly.

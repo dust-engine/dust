@@ -16,7 +16,10 @@
 //! are Rust booleans and numbers, V8 calls directly from optimized code, as
 //! fast API calls, many times faster than the others. A class can also have
 //! interceptors, which call its type's [`HostInterceptor`] methods for the
-//! other properties ([`Scope::class_with_interceptors`]).
+//! other properties ([`Scope::class_with_interceptors`]). Scripts see a class
+//! as its constructor ([`Class::constructor`]), which can carry Rust data
+//! that Rust reads when a script passes the class back
+//! ([`Members::class_data`]).
 //!
 //! Rust reads the values scripts pass it, objects and arrays among them
 //! ([`Object`], [`Array`]), without converting them.

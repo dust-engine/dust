@@ -62,6 +62,8 @@ impl Point {
         members.method("bool", |_: &Point, value: bool| value);
         members.method("bits", |point: &Point| point.x.get().to_bits());
         members.method("shifted", |_: &Point, value: i32| i64::from(value) << 40);
+        members.method("i64", |_: &Point, value: i64| value);
+        members.method("u64", |_: &Point, value: u64| value);
         members.method("distanceTo", |point: &Point, other: &Point| {
             (point.x.get() - other.x.get()).hypot(point.y.get() - other.y.get())
         });
@@ -500,4 +502,93 @@ fn checks_instance_types() {
         let class = cx.class::<Mixed>("Mixed", |_| {});
         cx.instance(&class, Record(vec![]));
     });
+}
+
+/// Methods take 64-bit integers as BigInts, wrapped to 64 bits, the same
+/// whether V8 has optimized the code that calls them; and throw a `TypeError`
+/// for any other value.
+#[test]
+fn takes_bigints() {
+    let (mut runtime, context) = runtime();
+    let rt = &mut runtime;
+    assert_eq!(cold_and_hot(rt, &context, "p.u64(5n)"), ["5", "5"]);
+    assert_eq!(
+        cold_and_hot(rt, &context, "p.u64(-1n)"),
+        ["18446744073709551615", "18446744073709551615"]
+    );
+    assert_eq!(
+        cold_and_hot(rt, &context, "p.u64(2n ** 64n + 5n)"),
+        ["5", "5"]
+    );
+    assert_eq!(
+        cold_and_hot(rt, &context, "p.i64(2n ** 63n)"),
+        ["-9223372036854775808", "-9223372036854775808"]
+    );
+    let thrown = "TypeError: argument 1 isn't a BigInt";
+    assert_eq!(cold_and_hot(rt, &context, "p.u64(5)"), [thrown, thrown]);
+    assert_eq!(cold_and_hot(rt, &context, "p.i64('5')"), [thrown, thrown]);
+    // From a loop V8 optimized for BigInts.
+    let source = "(function () { let n = 5n; for (let i = 0; i < 100000; i++) p.u64(n); \
+                  n = 5; return p.u64(n); })()";
+    assert_eq!(eval(rt, &context, source).unwrap_err(), thrown);
+}
+
+/// What `Tagged`'s constructor carries.
+struct Tag(&'static str);
+
+/// What `Marked`'s constructor carries, which takes no memory.
+struct Mark;
+
+/// A class's constructor is a function named for it, the same each time,
+/// whose objects are its instances, which scripts can't construct, and which
+/// carries the class's data to Rust.
+#[test]
+fn constructors_carry_data() {
+    let mut runtime = Runtime::new();
+    let context = runtime.new_context();
+    let results = runtime.enter(&context, |cx| {
+        let tagged = cx.class::<()>("Tagged", |members| members.class_data(Tag("tag")));
+        let marked = cx.class::<()>("Marked", |members| members.class_data(Mark));
+        let plain = cx.class::<()>("Plain", |_| {});
+        for (name, class) in [("Tagged", &tagged), ("Marked", &marked), ("Plain", &plain)] {
+            let constructor = class.constructor(cx);
+            cx.set_global(name, constructor, Access::Writable).unwrap();
+        }
+        let again = tagged.constructor(cx);
+        cx.set_global("again", again, Access::Writable).unwrap();
+        let instance = cx.instance(&tagged, ());
+        cx.set_global("t", instance, Access::Writable).unwrap();
+        let read = cx.function(|cx, mut args| {
+            let value = args.next().unwrap_or_else(|| cx.undefined());
+            let text = if let Some(tag) = value.as_class_data::<Tag>(cx) {
+                tag.0
+            } else if value.as_class_data::<Mark>(cx).is_some() {
+                "mark"
+            } else {
+                "none"
+            };
+            cx.string(text)
+        });
+        cx.set_global("read", read, Access::Writable).unwrap();
+        [
+            "typeof Tagged + ' ' + Tagged.name",
+            "Tagged === again",
+            "[t instanceof Tagged, t instanceof Plain, ({}) instanceof Tagged].join()",
+            "new Tagged()",
+            "Tagged()",
+            "[read(Tagged), read(Marked), read(Plain), read(t), read(() => 1), read(1)].join()",
+        ]
+        .map(|source| cx.eval(source))
+    });
+    assert_eq!(
+        results,
+        [
+            Ok("function Tagged".to_owned()),
+            Ok("true".to_owned()),
+            Ok("true,false,false".to_owned()),
+            Err("TypeError: Illegal constructor".to_owned()),
+            Err("TypeError: Illegal constructor".to_owned()),
+            Ok("tag,mark,none,none,none,none".to_owned()),
+        ]
+    );
 }
