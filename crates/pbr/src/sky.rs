@@ -35,6 +35,7 @@ pub struct SkyPlugin;
 
 impl Plugin for SkyPlugin {
     fn build(&self, app: &mut App) {
+        app.register_type::<AtmosphereState>();
         // Enable required extensions before device creation
         app.add_systems(
             Startup,
@@ -77,7 +78,7 @@ pub struct SkyAtmosphereLUTRenderSet;
 
 // Atmosphere parameters - must match shader struct layout exactly
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, bytemuck::Zeroable, bytemuck::Pod, Debug)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Zeroable, bytemuck::Pod, Debug, Reflect)]
 pub struct AtmosphereParams {
     // Planet geometry (km)
     bottom_radius: f32,
@@ -213,7 +214,8 @@ impl AtmosphereParams {
     }
 }
 
-#[derive(Clone, PartialEq, Resource)]
+#[derive(Clone, PartialEq, Resource, Reflect)]
+#[reflect(Resource)]
 pub struct AtmosphereState {
     pub params: AtmosphereParams,
     pub sun_elevation: f32, // radians

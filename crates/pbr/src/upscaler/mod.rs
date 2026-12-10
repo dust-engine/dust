@@ -79,7 +79,7 @@ pub struct ResetHistory;
 
 /// A way to turn `hdr_output` into `hdr_denoised_output`. Every variant exists
 /// on every platform; [`AvailableUpscalers`] says which this device runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, bevy::reflect::Reflect)]
 pub enum UpscalerBackend {
     /// Linear-filtered blit at native resolution: no denoising.
     #[default]

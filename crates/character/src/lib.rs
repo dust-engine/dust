@@ -25,13 +25,15 @@ impl Plugin for CharacterPlugin {
     fn build(&self, app: &mut App) {
         // Movement runs on the physics tick so move-and-slide sees consistent
         // collider positions; looking runs every frame so the mouse stays smooth.
-        app.add_systems(FixedUpdate, move_character)
+        app.register_type::<Character>()
+            .register_type::<CharacterCamera>()
+            .add_systems(FixedUpdate, move_character)
             .add_systems(Update, look_and_camera);
     }
 }
 
 /// How the character moves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect)]
 pub enum Mode {
     /// Gravity, ground detection, jumping and step-up through move-and-slide.
     Walk,
@@ -40,7 +42,7 @@ pub enum Mode {
 }
 
 /// Where the camera sits relative to the character.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect)]
 pub enum View {
     /// The camera sits at the character's eyes.
     FirstPerson,
@@ -50,7 +52,8 @@ pub enum View {
 
 /// A kinematic capsule character. Position the entity with a [`Transform`]; the
 /// capsule is centred on the translation, so the feet sit at `height / 2` below it.
-#[derive(Component)]
+#[derive(Component, Reflect)]
+#[reflect(Component)]
 #[require(
     RigidBody = RigidBody::Kinematic,
     CustomPositionIntegration,
@@ -152,7 +155,8 @@ impl Character {
 }
 
 /// Marks the entity whose [`Transform`] follows the character `0`'s eyes and look angles.
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Reflect)]
+#[reflect(Component)]
 pub struct CharacterCamera(pub Entity);
 
 /// Triggered on the character entity when [`Character::view`] changes, so the app

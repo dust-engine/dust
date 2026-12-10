@@ -162,7 +162,9 @@ impl Plugin for PbrRenderPlugin {
         app.add_systems(Startup, setup.after(CreateDevice));
         app.add_systems(Startup, setup_upscaler.after(CreateDevice));
         app.init_resource::<JitterState>();
-        app.init_resource::<RenderQualitySettings>();
+        app.init_resource::<RenderQualitySettings>()
+            .register_type::<RenderQualitySettings>()
+            .register_type::<camera::Camera>();
         app.init_resource::<UpscalerSessionState>();
         app.add_message::<upscaler::ResetHistory>();
         app.init_resource::<screenshot::Screenshots>();
@@ -549,7 +551,7 @@ pub struct HdrRenderTarget {
 /// render resolution relative to the display resolution; the exact render
 /// extent is resolved per display size via NGX's optimal-settings query
 /// (`NgxContext::get_optimal_settings`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
 pub enum UpscalerQualityMode {
     /// 0.33× render scale.
     UltraPerformance,
@@ -616,7 +618,8 @@ pub struct ScalingFactor {
 /// it depends on the (non-user-settable) display/swapchain resolution, and the
 /// backend that runs on [`UpscalerSessionState::active_backend`], since the
 /// device may not run the one picked here.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Reflect)]
+#[reflect(Resource)]
 pub struct RenderQualitySettings {
     /// Render scale of the backends that upscale.
     pub quality: UpscalerQualityMode,

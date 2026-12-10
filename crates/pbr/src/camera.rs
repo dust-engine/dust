@@ -1,7 +1,11 @@
 use std::ops::Range;
 
-use bevy::{ecs::component::Component, math::UVec2};
+use bevy::ecs::component::Component;
+use bevy::ecs::reflect::ReflectComponent;
+use bevy::math::UVec2;
+use bevy::reflect::Reflect;
 
+#[derive(Reflect)]
 pub struct Viewport {
     origin: UVec2,
     size: UVec2,
@@ -29,7 +33,8 @@ impl PhysicalCameraParameters {
     }
 }
 
-#[derive(Component)]
+#[derive(Component, Reflect)]
+#[reflect(Component)]
 pub struct Camera {
     pub viewport: Option<Viewport>,
     pub depth: Range<f32>,

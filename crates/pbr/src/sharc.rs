@@ -40,7 +40,7 @@ const RESOLVED_OFFSET: u64 = ACCUMULATION_OFFSET + 16 * ENTRIES as u64;
 const SIZE: u64 = RESOLVED_OFFSET + 16 * ENTRIES as u64;
 
 /// Debug views of the cache, drawn over the path-traced frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
 pub enum SharcView {
     #[default]
     Off,
@@ -71,7 +71,8 @@ impl SharcView {
 }
 
 /// The DevTools "Path tracer" page and the console's `path-tracer` edit these.
-#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Reflect)]
+#[reflect(Resource)]
 pub struct SharcSettings {
     /// Whether the path tracer's paths end in the cache. Off, the path tracer
     /// is the reference.
@@ -196,7 +197,8 @@ pub(crate) struct SharcPlugin;
 
 impl Plugin for SharcPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SharcSettings>();
+        app.init_resource::<SharcSettings>()
+            .register_type::<SharcSettings>();
         app.add_systems(
             Startup,
             (|mut device_builder: ResMut<DeviceBuilder>| {
