@@ -48,6 +48,8 @@ use crate::reflect::{Cast, ClassType, Classes, Root, entity_from_bits};
 /// methods that take one throw a `TypeError` for if no entity has them. A
 /// live value ([`reflect`]) reads its resource or component, or a field of
 /// one, from the world each time.
+///
+/// It belongs to the context it's made in, whose live values it makes.
 pub(crate) struct World {
     /// The world, while Rust sets it.
     scoped: Rc<Scoped<bevy::ecs::world::World>>,

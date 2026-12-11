@@ -33,6 +33,7 @@
 mod console;
 mod host;
 
+use std::rc::Rc;
 use std::sync::Once;
 
 pub use console::{
@@ -574,5 +575,19 @@ impl<'s, 'i> Scope<'s, 'i> {
         let global = self.0.get_current_context().global(&self.0);
         // Setting a private property of an ordinary object runs no script.
         global.set_private(&self.0, key, value.0);
+    }
+
+    /// The scope's context's `T`, made the first time it's asked for, and
+    /// dropped with the context. For Rust state of each context; a JavaScript
+    /// value it holds would keep the context alive, so those go in
+    /// [`Scope::set_context_value`] instead.
+    pub fn context_state<T: Default + 'static>(&mut self) -> Rc<T> {
+        let context = self.0.get_current_context();
+        if let Some(state) = context.get_slot::<T>() {
+            return state;
+        }
+        let state = Rc::new(T::default());
+        context.set_slot(state.clone());
+        state
     }
 }

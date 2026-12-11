@@ -14,17 +14,19 @@
 //! its value becomes. Any other enum is an object, as below, whose `variant`
 //! is the name of its variant.
 //!
-//! Any other value becomes a host object of a class of its type, named for it
+//! Any other value becomes an object of a class of its type, named for it
 //! (`Transform`), and made at runtime from its [`TypeInfo`] the first time an
-//! object of the type is made ([`Classes`]): a [`Reflected`], which holds a
-//! copy of it; or a [`Live`] value, which holds none, but reads a resource or
-//! a component in the world, or a field of one, each time a script reads it
-//! ([`Classes::live`]), and throws a `TypeError` while the world isn't
-//! available or doesn't have it. Copies and live values have classes of their
-//! own. The class has:
+//! object of the type is made ([`Classes`]): a host object, a [`Reflected`],
+//! which holds a copy of it; or a live value, which holds none, but reads a
+//! value in the world each time a script reads it, and throws a `TypeError`
+//! while the world isn't available or doesn't have it. A live resource or
+//! component is a host object, a [`Live`] value ([`Classes::live`]); a value
+//! nested in one is an object of a JavaScript class that holds where it is
+//! ([`nested`]). Copies and live values have classes of their own. The class
+//! has:
 //!
 //! - an accessor for each of a struct's fields, which reads it as [`to_js`]
-//!   converts it, or, for a live value, as a live value of the field, if it
+//!   converts it, or, for a live value, as a nested value of the field, if it
 //!   isn't a primitive; one of a field of a boolean, a number or an entity
 //!   reads it as a typed member, which V8 calls as a fast API call;
 //! - `toString()`, the value's `Debug` text, which V8 doesn't call to describe
@@ -33,14 +35,14 @@
 //!   ([`PartialReflect::reflect_partial_eq`]), which throws a `TypeError` for
 //!   any other value: each conversion makes a new object, so two objects of
 //!   one value aren't `===`. A copy's takes only copies, and a live value's
-//!   both.
+//!   any.
 //!
 //! A script can't change a copy. A live value's accessors have setters, which
-//! convert the value assigned to the field's type ([`Source::setters`]), and
-//! mark its resource or component changed. The constructor of a live value's
-//! class is what scripts see as a component's class ([`Classes::component`]).
-//! Only a struct's fields are accessors yet, not those of tuples, tuple
-//! structs and enums' variants, nor the items of lists, arrays, maps and sets.
+//! convert the value assigned to the field's type ([`from_js`]), and mark its
+//! resource or component changed. The constructor of a live value's class is
+//! what scripts see as a component's class ([`Classes::component`]). Only a
+//! struct's fields are accessors yet, not those of tuples, tuple structs and
+//! enums' variants, nor the items of lists, arrays, maps and sets.
 
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -59,6 +61,8 @@ use dust_v8::{BigInt, Class, Error, Exception, Members, Scope, Value};
 
 use crate::Scoped;
 
+mod nested;
+
 /// A reflected value, for scripts: a host object that holds a copy of it.
 pub(crate) struct Reflected(Box<dyn PartialReflect>);
 
@@ -69,18 +73,16 @@ pub(crate) fn entity_from_bits(bits: u64) -> Result<Entity, Error> {
         .ok_or_else(|| Error::TypeError(format!("{bits}n isn't an entity").into()))
 }
 
-/// A live value, for scripts: a host object that reads a value in the world
-/// each time a script reads it, and changes it when a script assigns its
-/// fields: a resource, a component, or a field of either, at the end of a
-/// path of struct fields from it.
+/// A live value, for scripts: a host object of a resource or a component,
+/// which reads it in the world each time a script reads it, and changes it
+/// when a script assigns its fields. The values nested in it are objects of
+/// JavaScript classes instead ([`nested`]).
 pub(crate) struct Live {
     world: Rc<Scoped<World>>,
     root: Root,
-    /// The indices of the struct fields from the root's value to this one.
-    path: Box<[u16]>,
 }
 
-/// The resource or component a [`Live`] value is, or is in.
+/// The resource or component a [`Live`] value is.
 #[derive(Clone, Copy)]
 pub(crate) struct Root {
     /// The resource's or component's id.
@@ -135,14 +137,25 @@ trait Source: Sized + 'static {
         let _ = (members, info);
     }
 
-    /// The field `index` of the struct, `field`, as a JavaScript value.
-    fn field_to_js<'s>(
-        &self,
-        cx: &mut Scope<'s, '_>,
+    /// Declares the methods `nested.js` uses, if it uses the class.
+    fn natives(members: &mut Members<Self>, symbols: &nested::Symbols) {
+        let _ = (members, symbols);
+    }
+
+    /// Declares the accessor of the struct's field `index`, named `name`, of
+    /// the type `ty`, which `info` describes, if it isn't a boolean, a number
+    /// or an entity, whose accessors are typed ([`Classes::field`]).
+    fn field(
         classes: &Rc<Classes>,
+        members: &mut Members<Self>,
+        name: &'static str,
         index: usize,
-        field: &dyn PartialReflect,
-    ) -> Result<Value<'s>, Exception<'s>>;
+        ty: TypeId,
+        info: Option<&'static TypeInfo>,
+    );
+
+    /// Declares an enum's `variant`.
+    fn variant(members: &mut Members<Self>);
 }
 
 /// A [`Source`] whose value scripts can change.
@@ -169,15 +182,31 @@ impl Source for Reflected {
         });
     }
 
-    /// A copy of the field, as [`to_js`] converts it.
-    fn field_to_js<'s>(
-        &self,
-        cx: &mut Scope<'s, '_>,
+    /// A getter of a copy of the field, as [`to_js`] converts it.
+    fn field(
         classes: &Rc<Classes>,
-        _: usize,
-        field: &dyn PartialReflect,
-    ) -> Result<Value<'s>, Exception<'s>> {
-        to_js(cx, classes, field)
+        members: &mut Members<Reflected>,
+        name: &'static str,
+        index: usize,
+        _: TypeId,
+        _: Option<&'static TypeInfo>,
+    ) {
+        let classes = classes.clone();
+        members.js_getter(name, move |this: &Reflected, cx| {
+            match struct_field(&*this.0, index) {
+                Some(field) => to_js(cx, &classes, field),
+                None => Err(MISSING_FIELD.to_exception(cx)),
+            }
+        });
+    }
+
+    fn variant(members: &mut Members<Reflected>) {
+        members.js_getter("variant", |this: &Reflected, cx| {
+            match this.0.reflect_ref() {
+                ReflectRef::Enum(value) => cx.string(value.variant_name()),
+                _ => Err(cx.type_error("the value isn't an enum")),
+            }
+        });
     }
 }
 
@@ -198,16 +227,12 @@ impl Source for Live {
             };
             // SAFETY: `cast` is for the root's type ([`Classes::live`]).
             let root = unsafe { &*(self.root.cast)(ptr.as_ptr().cast_mut().cast()) };
-            let mut value = root.as_partial_reflect();
-            for &index in &self.path {
-                value = path_field(value, index.into()).ok_or(MISSING_FIELD)?;
-            }
-            Ok(f(value))
+            Ok(f(root.as_partial_reflect()))
         })?
     }
 
-    /// A typed setter for a field of a boolean, a number or an entity. Any
-    /// other field's setter converts the value assigned ([`from_js`]).
+    /// A typed setter for a field of a boolean, a number or an entity. The
+    /// other fields are `nested.js`'s accessors.
     fn setters(members: &mut Members<Live>, info: &'static StructInfo) {
         for (index, field) in info.iter().enumerate() {
             let (name, ty) = (field.name(), field.type_id());
@@ -244,42 +269,11 @@ impl Source for Live {
                 isize => f64: |value| number_to_integer(value),
                 usize => f64: |value| number_to_integer(value),
             }
-            let info = field.type_info();
-            members.js_setter(name, move |this: &Live, cx, value| {
-                let value = from_js(cx, value, ty, info)?;
-                match with_field_mut(this, index, |field| field.try_apply(&*value)) {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(cx.type_error(&error.to_string())),
-                    Err(error) => Err(error.to_exception(cx)),
-                }
-            });
         }
     }
 
-    fn equals(members: &mut Members<Live>) {
-        members.js_method("equals", |this: &Live, cx, mut args| {
-            let other = args.next();
-            let copied;
-            let other: &dyn PartialReflect =
-                if let Some(other) = other.and_then(|other| other.as_host::<Reflected>(cx)) {
-                    &*other.0
-                } else if let Some(other) = other.and_then(|other| other.as_host::<Live>(cx)) {
-                    // Copied first, as reading both at once would borrow the
-                    // world twice.
-                    copied = other
-                        .with(copy)
-                        .map_err(|error| error.to_exception(cx))?
-                        .map_err(|message| cx.type_error(&message))?;
-                    &*copied
-                } else {
-                    return Err(cx.type_error("argument 1 isn't a reflected value"));
-                };
-            let equal = this
-                .with(|this| this.reflect_partial_eq(other))
-                .map_err(|error| error.to_exception(cx))?;
-            Ok(cx.boolean(equal.unwrap_or(false)))
-        });
-    }
+    /// `nested.js`'s, which takes nested values too.
+    fn equals(_: &mut Members<Live>) {}
 
     fn class_data(members: &mut Members<Live>, info: &'static TypeInfo) {
         members.class_data(ClassType {
@@ -288,54 +282,46 @@ impl Source for Live {
         });
     }
 
-    /// The field as JavaScript's own value if it's a primitive ([`primitive`]),
-    /// a fieldless enum or an `Option` of one ([`enum_to_js`]), or else a live
-    /// value of it, at the end of this one's path.
-    fn field_to_js<'s>(
-        &self,
-        cx: &mut Scope<'s, '_>,
+    /// An accessor of the field as [`to_js`] and [`from_js`] convert it, if
+    /// it's a string or a fieldless enum, which a console's preview of the
+    /// value shows, as it doesn't run JavaScript getters; or else
+    /// `nested.js`'s, which reads a nested value for a struct.
+    fn field(
         classes: &Rc<Classes>,
+        members: &mut Members<Live>,
+        name: &'static str,
         index: usize,
-        field: &dyn PartialReflect,
-    ) -> Result<Value<'s>, Exception<'s>> {
-        // `Some`s the field is in, which the path steps into.
-        let mut somes = 0;
-        let mut value = field;
-        let class = loop {
-            let ty = match primitive(cx, value) {
-                Ok(value) => return value,
-                Err(ty) => ty,
-            };
-            // Enums that aren't objects have no class, so a type that has one
-            // isn't one of them.
-            if let Some(class) = classes.made::<Live>(ty) {
-                break class;
+        ty: TypeId,
+        info: Option<&'static TypeInfo>,
+    ) {
+        if !nested::is_value(ty, info) {
+            return;
+        }
+        let classes = classes.clone();
+        members.js_getter(name, move |this: &Live, cx| {
+            let field = this
+                .with(|value| struct_field(value, index).map(|field| to_js(cx, &classes, field)));
+            match field {
+                Ok(Some(field)) => field,
+                Ok(None) => Err(MISSING_FIELD.to_exception(cx)),
+                Err(error) => Err(error.to_exception(cx)),
             }
-            match enum_to_js(cx, value) {
-                Some(EnumValue::Js(value)) => return value,
-                Some(EnumValue::Some(some)) => {
-                    somes += 1;
-                    value = some;
-                }
-                None => break classes.get::<Live>(cx, ty, || value.get_represented_type_info())?,
+        });
+        members.js_setter(name, move |this: &Live, cx, value| {
+            let value = from_js(cx, value, ty, info)?;
+            match with_field_mut(this, index, |field| field.try_apply(&*value)) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(cx.type_error(&error.to_string())),
+                Err(error) => Err(error.to_exception(cx)),
             }
-        };
-        let Ok(index) = u16::try_from(index) else {
-            return Err(cx.range_error("the struct has too many fields"));
-        };
-        let path = self
-            .path
-            .iter()
-            .copied()
-            .chain([index])
-            .chain(std::iter::repeat_n(0, somes))
-            .collect();
-        let live = Live {
-            world: self.world.clone(),
-            root: self.root,
-            path,
-        };
-        Ok(cx.instance(&class, live))
+        });
+    }
+
+    /// `nested.js`'s.
+    fn variant(_: &mut Members<Live>) {}
+
+    fn natives(members: &mut Members<Live>, symbols: &nested::Symbols) {
+        nested::root_natives(members, symbols);
     }
 }
 
@@ -364,19 +350,7 @@ impl SourceMut for Live {
             let ptr = resource.into_inner();
             // SAFETY: `cast` is for the root's type ([`Classes::live`]).
             let root = unsafe { &mut *(self.root.cast)(ptr.as_ptr().cast()) };
-            let mut value = root.as_partial_reflect_mut();
-            for &index in &self.path {
-                value = match value.reflect_mut() {
-                    ReflectMut::Struct(value) => {
-                        value.field_at_mut(index.into()).ok_or(MISSING_FIELD)?
-                    }
-                    ReflectMut::Enum(value) => {
-                        value.field_at_mut(index.into()).ok_or(MISSING_FIELD)?
-                    }
-                    _ => return Err(MISSING_FIELD),
-                };
-            }
-            Ok(f(value))
+            Ok(f(root.as_partial_reflect_mut()))
         })?
     }
 }
@@ -390,6 +364,8 @@ impl SourceMut for Live {
 pub(crate) struct Classes {
     copies: RefCell<TypeIdHashMap<Rc<Class>>>,
     live: RefCell<TypeIdHashMap<Rc<Class>>>,
+    /// What nested values need ([`nested`]).
+    pub(crate) nested: nested::Types,
 }
 
 impl Classes {
@@ -434,12 +410,8 @@ impl Classes {
         info: &'static TypeInfo,
     ) -> Result<Value<'s>, Exception<'s>> {
         let class = self.get::<Live>(cx, info.type_id(), || Some(info))?;
-        let live = Live {
-            world,
-            root,
-            path: Box::new([]),
-        };
-        Ok(cx.instance(&class, live))
+        nested::install(self, cx, &class, info)?;
+        Ok(cx.instance(&class, Live { world, root }))
     }
 
     /// The class of the component of the type `info` describes, as scripts see
@@ -456,6 +428,7 @@ impl Classes {
         cast: Cast,
     ) -> Result<Value<'s>, Exception<'s>> {
         let class = self.get::<Live>(cx, info.type_id(), || Some(info))?;
+        nested::install(self, cx, &class, info)?;
         let constructor = class.constructor(cx);
         let ty = constructor
             .as_class_data::<ClassType>(cx)
@@ -469,6 +442,7 @@ impl Classes {
     fn declare<S: Source>(self: &Rc<Self>, cx: &mut Scope, info: &'static TypeInfo) -> Class {
         let path = info.type_path_table();
         let name = path.ident().unwrap_or(path.short_path());
+        let symbols = self.nested.symbols(cx);
         cx.class::<S>(name, |members| {
             members.js_method("toString", |this: &S, cx, _| {
                 match this.with(|value| format!("{value:?}")) {
@@ -478,33 +452,35 @@ impl Classes {
             });
             S::equals(members);
             S::class_data(members, info);
+            S::natives(members, &symbols);
             match info {
                 TypeInfo::Struct(info) => {
                     for (index, field) in info.iter().enumerate() {
-                        self.field(members, field.name(), field.type_id(), index);
+                        self.field(
+                            members,
+                            field.name(),
+                            field.type_id(),
+                            field.type_info(),
+                            index,
+                        );
                     }
                     S::setters(members, info);
                 }
-                TypeInfo::Enum(_) => members.js_getter("variant", |this: &S, cx| {
-                    let variant = this.with(|value| match value.reflect_ref() {
-                        ReflectRef::Enum(value) => cx.string(value.variant_name()),
-                        _ => Err(cx.type_error("the value isn't an enum")),
-                    });
-                    variant.unwrap_or_else(|error| Err(error.to_exception(cx)))
-                }),
+                TypeInfo::Enum(_) => S::variant(members),
                 _ => {}
             }
         })
     }
 
     /// Declares the accessor of the field `index` of a struct, named `name`,
-    /// whose type is `ty`: a typed getter if its type is a boolean or a
-    /// number.
+    /// whose type is `ty`: a typed getter if its type is a boolean, a number
+    /// or an entity, or else what `S` declares ([`Source::field`]).
     fn field<S: Source>(
         self: &Rc<Self>,
         members: &mut Members<S>,
-        name: &str,
+        name: &'static str,
         ty: TypeId,
+        info: Option<&'static TypeInfo>,
         index: usize,
     ) {
         /// A typed getter, which reads a field of the type `$field` as `$js`,
@@ -542,17 +518,7 @@ impl Classes {
             isize => f64: |value| isize_to_number(value).map_err(range_error),
             usize => f64: |value| usize_to_number(value).map_err(range_error),
         }
-        let classes = self.clone();
-        members.js_getter(name, move |this: &S, cx| {
-            let field = this.with(|value| {
-                struct_field(value, index).map(|field| this.field_to_js(cx, &classes, index, field))
-            });
-            match field {
-                Ok(Some(field)) => field,
-                Ok(None) => Err(MISSING_FIELD.to_exception(cx)),
-                Err(error) => Err(error.to_exception(cx)),
-            }
-        });
+        S::field(self, members, name, index, ty, info);
     }
 }
 
