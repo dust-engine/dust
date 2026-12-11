@@ -1,15 +1,16 @@
-//! A runtime's [`Inspector`]: V8's inspector of the runtime's contexts, and,
-//! while a console is attached, as a browser's DevTools are open, a session
-//! of the DevTools protocol, through which V8's own `console` reports its
-//! calls, and the console evaluates lines and explores the values they show.
+//! A runtime's [`Inspector`]: V8's inspector of the runtime's contexts.
+//!
+//! While a console is attached, as when a browser's DevTools are open, the
+//! inspector holds a DevTools protocol session. Through it, V8 reports the
+//! calls to its own `console`, and the console evaluates lines and explores
+//! the values they show.
 //!
 //! As in a browser, V8 keeps the last 1000 calls to `console` in the contexts
-//! it inspects, with their values, whether or not a console is attached; the
-//! session reports those first, then each call, as a [`ConsoleMessage`] to
-//! the inspector's console handler, with the values it was given, as
-//! [`RemoteObject`]s. While the console is attached, the session keeps alive
-//! the values it reports, and those of the lines the console evaluates, so
-//! that it can explore them, until it's cleared ([`Inspector::clear`]) or
+//! it inspects, with their values, whether or not a console is attached. The
+//! session reports those first, then each new call, as a [`ConsoleMessage`] to
+//! the inspector's console handler, with its values as [`RemoteObject`]s. The
+//! session keeps alive the values it reports, and those of the lines the
+//! console evaluates, until the console is cleared ([`Inspector::clear`]) or
 //! detached.
 
 mod format;
@@ -108,8 +109,8 @@ impl Evaluation {
     }
 }
 
-/// A runtime's inspector ([`Runtime::inspector`](crate::Runtime::inspector)):
-/// while a console is attached, it reports the calls to `console` in the
+/// A runtime's inspector ([`Runtime::inspector`](crate::Runtime::inspector)).
+/// While a console is attached, it reports the calls to `console` in the
 /// contexts it inspects to its console handler, and evaluates the console's
 /// lines and explores the values they show.
 pub struct Inspector<'r> {
@@ -154,12 +155,12 @@ impl Inspector<'_> {
         InspectedContext { name }
     }
 
-    /// Attaches a console, as opening a browser's DevTools does, if none is:
-    /// reports to the handler the calls to `console` V8 kept, the last 1000
-    /// since the console was last cleared, as `replayed`, then each call as
-    /// it's made, until the console detaches. The values reported, and those
-    /// of the lines the console evaluates, stay alive until the console is
-    /// cleared or detaches.
+    /// Attaches a console, as opening a browser's DevTools does, unless one is
+    /// attached already. Reports to the handler the calls to `console` that V8
+    /// kept (the last 1000 since the console was last cleared) as `replayed`,
+    /// then each call as it's made, until the console detaches. The values
+    /// reported, and those of the lines the console evaluates, stay alive
+    /// until the console is cleared or detaches.
     pub fn attach(&mut self) {
         if self.state.session.is_some() {
             return;
@@ -198,8 +199,8 @@ impl Inspector<'_> {
         }
     }
 
-    /// Detaches the console, if one is attached, letting go of the values it
-    /// kept alive. V8 keeps the calls to `console` for the next console.
+    /// Detaches the console, if one is attached, releasing the values it kept
+    /// alive. V8 keeps the calls to `console` for the next console.
     pub fn detach(&mut self) {
         self.state.session = None;
         self.state.shared.contexts.borrow_mut().clear();
@@ -298,12 +299,11 @@ impl Inspector<'_> {
         Ok(evaluation(evaluated))
     }
 
-    /// Lets go of the values kept alive for the console: those given to
-    /// `console`, and those of the lines it evaluated and the properties it
-    /// explored, as clearing a browser's console does. It also resets
-    /// `console.count`'s counts, and lets go of the calls V8 kept.
-    /// `console.clear()` does the same. Does nothing if no console is
-    /// attached.
+    /// Releases the values kept alive for the console, as clearing a
+    /// browser's console does: those given to `console`, and those of the
+    /// lines it evaluated and the properties it explored. Also resets
+    /// `console.count`'s counts and drops the calls V8 kept, as
+    /// `console.clear()` does. Does nothing if no console is attached.
     pub fn clear(&mut self) {
         if self.state.session.is_some() {
             self.send::<Json>("Runtime.discardConsoleEntries", json!({}))
@@ -312,10 +312,12 @@ impl Inspector<'_> {
     }
 
     /// Makes the protocol's call `method` with `params`, and returns its
-    /// result, or the error the inspector responds with. Runs the microtasks
-    /// queued, as an evaluation in REPL mode, which awaits its value, responds
-    /// only once they've run; a call that doesn't respond then, as a line
-    /// awaiting a promise that never settles, fails.
+    /// result, or the error the inspector responds with.
+    ///
+    /// Runs the queued microtasks before reading the response, as an
+    /// evaluation in REPL mode awaits its value and responds only once they've
+    /// run. A call that hasn't responded by then, such as a line awaiting a
+    /// promise that never settles, fails.
     fn send<T: DeserializeOwned>(&mut self, method: &str, params: Json) -> Result<T, String> {
         let Some(session) = &self.state.session else {
             return Err("no console is attached".to_owned());

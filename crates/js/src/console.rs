@@ -1,21 +1,21 @@
 //! Scripts' calls to `console`, logged through `tracing` with the target
-//! [`TARGET`] while a console is attached, so that they show in it and in the
-//! game's log.
+//! [`TARGET`] while a console is attached, so that they show in the console
+//! and in the game's log.
 //!
-//! Each event has the script's location as the fields `source.file` and
-//! `source.line`, and `console.clear()` logs an event with the field
-//! `console.clear`, which DevTools' console takes to clear its rows.
+//! - Each event has the script's location in the fields `source.file` and
+//!   `source.line`.
+//! - `console.clear()` logs an event with the field `console.clear`, on
+//!   which DevTools' console clears its rows.
+//! - The calls V8 kept from before the console attached, which it reports as
+//!   the console attaches, are logged with the target [`REPLAY_TARGET`],
+//!   which the game's log leaves out, as it showed them already. They're
+//!   preceded by an event with the field `console.replay`, on which DevTools'
+//!   console drops its script rows, as the replay shows them again.
 //!
-//! The calls V8 kept from before the console attached, which it reports as
-//! the console attaches, are logged with the target [`REPLAY_TARGET`], which the
-//! game's log leaves out, as it showed them already, or wasn't to: first an
-//! event with the field `console.replay`, which DevTools' console takes to
-//! drop its scripts' rows, which the replay shows again, then the calls.
-//!
-//! An event's message is the call's text. Its parts, with the values a console
-//! can explore, go to the `tracing` layer that wants them out of band: while
-//! the event is logged, which layers do on the thread that logs it,
-//! [`take_logged_parts`] returns them.
+//! An event's message is the call's text. Its parts, including the values a
+//! console can explore, go out of band to the `tracing` layer that wants
+//! them: [`take_logged_parts`] returns them while the event is being logged,
+//! which layers do on the thread that logs it.
 
 use std::cell::RefCell;
 
