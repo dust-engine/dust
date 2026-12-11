@@ -46,16 +46,37 @@ struct Point {
     y: f32,
 }
 
+/// The resource the enum benchmarks read.
+#[derive(Resource, Reflect)]
+struct Shaped {
+    shape: Shape,
+}
+
+#[derive(Reflect)]
+enum Shape {
+    Dot,
+    Circle { radius: f32 },
+    Ring { radius: f32, width: f32 },
+}
+
 /// Times `expression`, read `READS` times an iteration, in a console of its
-/// own, whose world has `ENTITIES` entities, a `Sample`, and `m`, an entity
-/// with a `Moving`, whose class is `Moving`, after the line `setup` runs.
+/// own, whose world has `ENTITIES` entities, a `Sample`, a `Shaped`, and `m`,
+/// an entity with a `Moving`, whose class is `Moving`, after the line `setup`
+/// runs.
 fn bench(b: &mut Bencher, setup: &str, expression: &str) {
     let mut app = App::new();
     app.add_plugins(JsPlugin)
         .register_type::<Sample>()
-        .register_type::<Moving>();
+        .register_type::<Moving>()
+        .register_type::<Shaped>();
     let world = app.world_mut();
     world.insert_resource(Sample { x: 1.5 });
+    world.insert_resource(Shaped {
+        shape: Shape::Ring {
+            radius: 1.0,
+            width: 0.5,
+        },
+    });
     let moving = world
         .spawn(Moving {
             speed: 2.0,
@@ -175,4 +196,47 @@ fn kept_nested_field(b: &mut Bencher) {
 #[bench]
 fn nested_set(b: &mut Bencher) {
     bench(b, COMPONENT, "(c.position.x = i)");
+}
+
+/// The line that makes `s`, the `Shaped`, for the enum benchmarks.
+const SHAPED: &str = "var s = world.resource('Shaped')";
+
+/// A field of the variant of an enum field, which only one variant has.
+#[bench]
+fn variant_field(b: &mut Bencher) {
+    bench(b, SHAPED, "s.shape.width");
+}
+
+/// A field of the variant of an enum field, which other variants have too,
+/// so the read asks which variant the enum has.
+#[bench]
+fn shared_variant_field(b: &mut Bencher) {
+    bench(b, SHAPED, "s.shape.radius");
+}
+
+/// Assigning an enum field an object of its variant, which writes its fields.
+#[bench]
+fn variant_assign(b: &mut Bencher) {
+    bench(
+        b,
+        SHAPED,
+        "(s.shape = { variant: 'Ring', radius: i, width: 1 }, 0)",
+    );
+}
+
+/// Assigning an enum field an object of another variant, which Rust makes.
+#[bench]
+fn variant_switch(b: &mut Bencher) {
+    bench(
+        b,
+        SHAPED,
+        "(s.shape = i & 1 ? { variant: 'Ring', radius: 1, width: 1 } \
+         : { variant: 'Circle', radius: 1 }, 0)",
+    );
+}
+
+/// Assigning a struct field an object.
+#[bench]
+fn struct_assign(b: &mut Bencher) {
+    bench(b, COMPONENT, "(c.position = { x: i, y: 0 }, 0)");
 }

@@ -6,14 +6,17 @@
 //! costs about what a read of a field of `c` does.
 //!
 //! A path packs the field indices from the root: a step to the field `index`
-//! makes `path * 256 + index + 1`. A step into an `Option` is a step to the
-//! field of its `Some`. A path names any field of a root, so Rust checks the
-//! type of the field it ends at before reading or writing it.
+//! makes `path * 256 + index + 1`. An enum's fields are those of all its
+//! variants, in order, so a step names a field of one variant, and reading it
+//! throws while the enum has another ([`path_field`]); a step into an
+//! `Option` is a step to the field of its `Some`. A path names any field of a
+//! root, so Rust checks the type of the field it ends at before reading or
+//! writing it.
 //!
-//! A root's class has typed accessors for its fields of booleans, numbers and
-//! entities, as copies' do; `nested.js` installs the others, and `equals`, on
-//! the class's prototype in each context, the first time the context needs
-//! the class ([`install`]).
+//! A struct root's class has typed accessors for its fields of booleans,
+//! numbers and entities, as copies' do; `nested.js` installs the others, the
+//! fields of other roots, and `equals`, on the class's prototype in each
+//! context, the first time the context needs the class ([`install`]).
 
 use std::any::TypeId;
 use std::cell::{OnceCell, RefCell};
@@ -24,14 +27,14 @@ use bevy::platform::collections::HashSet;
 use bevy::platform::hash::NoOpHash;
 use bevy::reflect::enums::{DynamicEnum, VariantInfo};
 use bevy::reflect::tuple::DynamicTuple;
-use bevy::reflect::{PartialReflect, ReflectMut, ReflectRef, TypeInfo};
+use bevy::reflect::{PartialReflect, ReflectRef, TypeInfo};
 use bevy::utils::TypeIdHashMap;
 use dust_v8::{Arguments, Class, ContextKey, Error, Exception, Members, Scope, Symbol, Value};
 
 use super::{
     Classes, EnumKind, Live, MISSING_FIELD, Reflected, Source, SourceMut, copy, entity_from_bits,
-    enum_kind, from_js, isize_to_number, number_to_integer, path_field, range_error, to_js,
-    usize_to_number,
+    enum_kind, from_js, isize_to_number, number_to_integer, path_field, path_field_mut,
+    range_error, to_js, usize_to_number,
 };
 
 /// The types of nested values, by the keys `nested.js` knows them by, and the
@@ -199,7 +202,7 @@ impl Live {
         self.with(|root| {
             let mut value = root;
             for index in steps {
-                value = path_field(value, index).ok_or(MISSING_FIELD)?;
+                value = path_field(value, index)?;
             }
             Ok(f(value))
         })?
@@ -207,7 +210,7 @@ impl Live {
 
     /// Runs `f` with the value at `path` from this one, to change it, which
     /// marks the root changed, or returns what to throw if it can't be
-    /// changed.
+    /// changed, without marking it.
     fn with_at_mut<R>(
         &self,
         path: f64,
@@ -217,15 +220,10 @@ impl Live {
         self.with_mut(|root| {
             let mut value = root;
             for index in steps {
-                value = match value.reflect_mut() {
-                    ReflectMut::Struct(value) => value.field_at_mut(index),
-                    ReflectMut::Enum(value) => value.field_at_mut(index),
-                    _ => None,
-                }
-                .ok_or(MISSING_FIELD)?;
+                value = path_field_mut(value, index)?;
             }
             Ok(f(value))
-        })?
+        })
     }
 }
 
@@ -388,8 +386,25 @@ fn declare_natives(members: &mut Members<Natives>, classes: Weak<Classes>) {
         .unwrap_or_else(|error| Err(error.to_exception(cx)))
     });
 
+    // Throws what reading the value at a path would, if it can't be read.
+    members.method("check", |_: &Natives, root: &Live, path: f64| {
+        root.with_at(path, |_| ())
+    });
+
+    // The index of the variant of the enum at a path.
+    members.method("variantIndex", |_: &Natives, root: &Live, path: f64| {
+        root.with_at(path, |value| match value.reflect_ref() {
+            ReflectRef::Enum(value) => Ok(value.variant_index() as u32),
+            _ => Err(Error::TypeError("the value isn't an enum".into())),
+        })?
+    });
+
     // The type whose key is the argument, as `nested.js` makes its class
-    // from: `[name, isEnum, [[fieldName, kind], ...]]` ([`kind`]).
+    // from: `[name, form, [[fieldName, kind, step, variant], ...], variants]`,
+    // where `form` is 'struct', 'enum' or 'other', `kind` is the field's
+    // [`kind`], `step` the path's step to it, `variant` the index of the
+    // enum's variant it's a field of, or -1, and `variants` the names of the
+    // enum's variants.
     members.js_method("describe", move |_: &Natives, cx, mut args| {
         let classes = upgrade(cx, &classes)?;
         let Some(info) = args
@@ -399,23 +414,34 @@ fn declare_natives(members: &mut Members<Natives>, classes: Weak<Classes>) {
         else {
             return Err(cx.type_error("not a type's key"));
         };
-        let path = info.type_path_table();
-        let name = cx.string(path.ident().unwrap_or(path.short_path()))?;
-        let is_enum = cx.boolean(matches!(info, TypeInfo::Enum(_)));
-        let mut fields = Vec::new();
-        if let TypeInfo::Struct(info) = info {
-            // A path's step holds an index below 255.
-            if info.field_len() > 255 {
-                return Err(cx.range_error("the struct has more than 255 fields"));
-            }
-            for field in info.iter() {
-                let name = cx.string(field.name())?;
-                let kind = kind(cx, &classes, field.type_id(), field.type_info())?;
-                fields.push(cx.array(&[name, kind]));
+        let name = cx.string(super::type_name(Some(info)))?;
+        let form = cx.string(match info {
+            TypeInfo::Struct(_) => "struct",
+            TypeInfo::Enum(_) => "enum",
+            _ => "other",
+        })?;
+        let fields = super::fields(info);
+        // A path's step holds an index below 255.
+        if fields.len() > 255 {
+            return Err(cx.range_error("the value has more than 255 fields"));
+        }
+        let mut described = Vec::new();
+        for (index, (field, variant)) in fields.iter().enumerate() {
+            let name = cx.string(&field.name)?;
+            let kind = kind(cx, &classes, field.ty, field.info)?;
+            let step = cx.number((index + 1) as f64);
+            let variant = cx.number(variant.map_or(-1.0, |variant| variant as f64));
+            described.push(cx.array(&[name, kind, step, variant]));
+        }
+        let fields = cx.array(&described);
+        let mut variants = Vec::new();
+        if let TypeInfo::Enum(info) = info {
+            for name in info.variant_names() {
+                variants.push(cx.string(name)?);
             }
         }
-        let fields = cx.array(&fields);
-        Ok(cx.array(&[name, is_enum, fields]))
+        let variants = cx.array(&variants);
+        Ok(cx.array(&[name, form, fields, variants]))
     });
 }
 

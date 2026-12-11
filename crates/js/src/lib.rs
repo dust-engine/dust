@@ -754,7 +754,7 @@ mod tests {
         assert_eq!((lamp.anchor, lamp.level), (None, None));
         assert_eq!(
             first_line(eval(world, "a.x")),
-            "TypeError: the value doesn't have this field of its type"
+            "TypeError: the Option is None, not Some"
         );
         eval(world, "var p = world.resource('Lantern'); l.anchor = a").unwrap_err();
         world.resource_mut::<Lantern>().anchor = Some(Point { x: 3.0, y: 4.0 });
@@ -774,14 +774,214 @@ mod tests {
             ),
             ("l.level = '1'", "TypeError: not a number"),
             ("l.anchor = 1", "TypeError: not a value of the field's type"),
+            ("l.anchor = {}", "TypeError: the Point's x is missing"),
             (
-                "l.shape = 'Dot'",
-                "TypeError: not a value of the field's type",
+                "l.shape = 'Circle'",
+                "TypeError: Circle has fields: assign an object whose variant is 'Circle'",
             ),
         ] {
             assert_eq!(first_line(eval(world, source)), thrown, "{source}");
         }
         assert!(!world.is_resource_changed::<Lantern>());
+    }
+
+    #[derive(Reflect, Clone, Copy, PartialEq, Debug)]
+    enum Brush {
+        Off,
+        Round { radius: f32, soft: bool },
+        Square { radius: u8 },
+        Stamp(Point, f32),
+    }
+
+    #[derive(Reflect, Clone, Copy, PartialEq, Debug)]
+    struct Pair(f32, u8);
+
+    #[derive(Resource, Reflect)]
+    struct Canvas {
+        brush: Brush,
+        pair: Pair,
+        tuple: (f32, bool),
+        size: Option<Pair>,
+    }
+
+    #[derive(Resource, Reflect, Clone, Copy, PartialEq, Debug)]
+    enum Tool {
+        Pen,
+        Eraser { width: f32 },
+    }
+
+    #[derive(Component, Reflect)]
+    #[reflect(Component)]
+    struct Owner(Entity);
+
+    /// The fields of enums' variants, tuple structs and tuples are accessors
+    /// of nested values and roots, which throw while the enum has another
+    /// variant; and fields take objects of their fields, an enum's with its
+    /// `variant`.
+    #[test]
+    fn scripts_use_data_enums() {
+        let mut app = App::new();
+        app.add_plugins(JsPlugin)
+            .register_type::<Canvas>()
+            .register_type::<Tool>()
+            .register_type::<Owner>();
+        let world = app.world_mut();
+        with_console(world, |runtime, _| runtime.attach_console());
+        world.insert_resource(Canvas {
+            brush: Brush::Round {
+                radius: 2.0,
+                soft: true,
+            },
+            pair: Pair(1.5, 2),
+            tuple: (0.5, true),
+            size: None,
+        });
+        world.insert_resource(Tool::Eraser { width: 2.0 });
+        let owner = world.spawn_empty().id();
+        let owned = world.spawn(Owner(owner)).id();
+        let eval = eval_console_command;
+        eval(
+            world,
+            &format!(
+                "var c = world.resource('Canvas'); var b = c.brush; \
+                 var t = world.resource('Tool'); var o = world.get({}, world.component('Owner'))",
+                bigint(owned)
+            ),
+        )
+        .unwrap();
+        let canvas = |world: &World| {
+            let canvas = world.resource::<Canvas>();
+            (canvas.brush, canvas.pair, canvas.tuple, canvas.size)
+        };
+        for (source, result) in [
+            ("[b.variant, b.radius, b.soft].join()", "Round,2,true"),
+            (
+                "Object.keys(Object.getPrototypeOf(b)).join()",
+                "0,1,radius,soft,variant",
+            ),
+            ("(b.radius = 3, c.brush.radius)", "3"),
+            (
+                "[c.pair[0], c.pair[1], c.tuple[0], c.tuple[1]].join()",
+                "1.5,2,0.5,true",
+            ),
+            ("[t.variant, t.width].join()", "Eraser,2"),
+            ("o[0]", &bigint(owner)),
+        ] {
+            assert_eq!(eval(world, source).as_deref(), Ok(result), "{source}");
+        }
+
+        eval(
+            world,
+            "c.brush = { variant: 'Square', radius: 4 }; c.pair[1] = 9; c.tuple = [2, false]; \
+             c.size = [3, 4]",
+        )
+        .unwrap();
+        assert_eq!(
+            canvas(world),
+            (
+                Brush::Square { radius: 4 },
+                Pair(1.5, 9),
+                (2.0, false),
+                Some(Pair(3.0, 4))
+            )
+        );
+        for (source, result) in [
+            ("typeof b.radius + ' ' + b.radius", "number 4"),
+            ("c.size[1]", "4"),
+            ("(b.radius = 5, b.radius)", "5"),
+        ] {
+            assert_eq!(eval(world, source).as_deref(), Ok(result), "{source}");
+        }
+
+        // Objects of the enum's variant, and of tuples, write their fields,
+        // from optimized code too, all or none.
+        eval(
+            world,
+            "(function () { for (let i = 0; i < 100000; i++) { \
+             c.brush = { variant: 'Square', radius: i & 255 }; c.pair = [i, 1]; } })()",
+        )
+        .unwrap();
+        assert_eq!(
+            (canvas(world).0, canvas(world).1),
+            (Brush::Square { radius: 159 }, Pair(99999.0, 1))
+        );
+        world.clear_trackers();
+        for (source, thrown) in [
+            (
+                "c.brush = { variant: 'Square', radius: 300 }",
+                "RangeError: 300 isn't a safe integer that u8 holds",
+            ),
+            (
+                "c.pair = [7, -1]",
+                "RangeError: -1 isn't a safe integer that u8 holds",
+            ),
+            ("c.pair = [7]", "TypeError: the Pair's 1 is missing"),
+        ] {
+            assert_eq!(first_line(eval(world, source)), thrown, "{source}");
+        }
+        assert!(!world.is_resource_changed::<Canvas>());
+        assert_eq!(canvas(world).1, Pair(99999.0, 1));
+
+        eval(
+            world,
+            "c.brush = { variant: 'Stamp', 0: { x: 1, y: 2 }, 1: 0.5 }; b[0].y = 7",
+        )
+        .unwrap();
+        assert_eq!(canvas(world).0, Brush::Stamp(Point { x: 1.0, y: 7.0 }, 0.5));
+        eval(
+            world,
+            "c.brush = { variant: 'Round', radius: b[1], soft: false }",
+        )
+        .unwrap();
+        assert_eq!(
+            canvas(world).0,
+            Brush::Round {
+                radius: 0.5,
+                soft: false
+            }
+        );
+        eval(world, "b.variant = 'Off'").unwrap();
+        assert_eq!(canvas(world).0, Brush::Off);
+
+        eval(world, "t.width = 3").unwrap();
+        assert_eq!(*world.resource::<Tool>(), Tool::Eraser { width: 3.0 });
+        eval(world, "t.variant = 'Pen'").unwrap();
+        assert_eq!(*world.resource::<Tool>(), Tool::Pen);
+        eval(world, &format!("o[0] = {}", bigint(owned))).unwrap();
+        assert_eq!(world.get::<Owner>(owned).unwrap().0, owned);
+
+        world.clear_trackers();
+        for (source, thrown) in [
+            ("b.radius", "TypeError: the Brush is Off, not Round"),
+            ("b[0]", "TypeError: the Brush is Off, not Stamp"),
+            ("b.soft = true", "TypeError: the Brush is Off, not Round"),
+            ("t.width", "TypeError: the Tool is Pen, not Eraser"),
+            (
+                "c.brush = { variant: 'Round', radius: 1 }",
+                "TypeError: the Brush's soft is missing",
+            ),
+            (
+                "c.brush = { variant: 'Oval' }",
+                "TypeError: 'Oval' isn't a variant of Brush",
+            ),
+            (
+                "c.brush = {}",
+                "TypeError: not a variant's name, or an object whose variant is one",
+            ),
+            (
+                "b.variant = 'Square'",
+                "TypeError: Square has fields: assign an object whose variant is 'Square'",
+            ),
+            ("t.variant = 1", "TypeError: not a string"),
+            (
+                "c.brush = { variant: 'Square', radius: 300 }",
+                "RangeError: 300 isn't a safe integer that u8 holds",
+            ),
+        ] {
+            assert_eq!(first_line(eval(world, source)), thrown, "{source}");
+        }
+        assert!(!world.is_resource_changed::<Canvas>());
+        assert!(!world.is_resource_changed::<Tool>());
     }
 
     #[derive(Reflect, Clone, Copy, PartialEq, Debug)]
@@ -840,6 +1040,15 @@ mod tests {
         }
         assert_eq!(world.get::<Body>(first).unwrap().position.x, 3.0);
 
+        eval(world, "b.position = { x: 8, y: 9 }").unwrap();
+        assert_eq!(
+            world.get::<Body>(second).unwrap().position,
+            Point { x: 8.0, y: 9.0 }
+        );
+        assert_eq!(
+            first_line(eval(world, "b.position = { x: 1 }")),
+            "TypeError: the Point's y is missing"
+        );
         eval(world, "b.position = p").unwrap();
         assert_eq!(world.get::<Body>(second).unwrap().position.x, 3.0);
         assert!(eval(world, "a.equals(b)").is_ok_and(|equal| equal == "true"));

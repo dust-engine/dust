@@ -1704,6 +1704,12 @@ impl From<String> for Name {
     }
 }
 
+impl From<Cow<'static, str>> for Name {
+    fn from(name: Cow<'static, str>) -> Name {
+        Name(NameKind::String(name))
+    }
+}
+
 impl From<&Symbol> for Name {
     fn from(symbol: &Symbol) -> Name {
         Name(NameKind::Symbol(symbol.0.clone()))
