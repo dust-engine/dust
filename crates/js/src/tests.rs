@@ -557,6 +557,14 @@ fn scripts_use_data_enums() {
         let canvas = world.resource::<Canvas>();
         (canvas.brush, canvas.pair, canvas.tuple, canvas.size)
     };
+    // A console's preview shows an enum's or a tuple struct's own fields.
+    let owner_preview = format!("Owner {{0: {}}}", bigint(owner));
+    for (source, result) in [
+        ("t", "Tool {variant: 'Eraser', width: 2}"),
+        ("o", &owner_preview),
+    ] {
+        assert_eq!(eval(world, source).as_deref(), Ok(result), "{source}");
+    }
     for (source, result) in [
         ("[b.variant, b.radius, b.soft].join()", "Round,2,true"),
         (

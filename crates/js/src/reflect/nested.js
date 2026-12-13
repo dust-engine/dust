@@ -70,21 +70,23 @@ class Nested {
     // Defines the accessors of the fields in `description` on `prototype`,
     // and an enum's `variant`. The prototype is a nested class's if `nested`,
     // whose objects hold their root and path; or else a root class's, whose
-    // objects are roots themselves, and on which Rust has defined a struct's
-    // typed and value fields already. `cache` is the root class's.
+    // objects are roots themselves, and on which Rust has already defined
+    // `variant`, and the typed and value fields whose name no other field
+    // shares. `cache` is the root class's.
     defineFields = (prototype, [, form, fields], cache, nested) => {
       // The fields by name: an enum's variants can share one.
       const byName = new Map();
       for (const field of fields) {
-        const [name, kind] = field;
-        const definedByRust =
-          !nested && form === "struct" && (TYPED_KINDS.includes(kind[0]) || kind[0] === "value");
-        if (definedByRust) continue;
+        const [name] = field;
         const same = byName.get(name);
         if (same === undefined) byName.set(name, [field]);
         else same.push(field);
       }
       for (const [name, same] of byName) {
+        const [[, [kind]]] = same;
+        const definedByRust =
+          !nested && same.length === 1 && (TYPED_KINDS.includes(kind) || kind === "value");
+        if (definedByRust) continue;
         let property;
         if (same.length === 1) {
           const [, kind, step, variant] = same[0];
@@ -145,30 +147,18 @@ class Nested {
         }
         Object.defineProperty(prototype, name, { ...property, enumerable: true });
       }
-      if (form === "enum") {
+      if (form === "enum" && nested) {
         // Assigning a variant's name switches to it, if it has no fields.
-        const variantName = (value) => {
-          if (typeof value !== "string") throw new TypeError("not a string");
-          return value;
-        };
-        const property = nested
-          ? {
-              get() {
-                return natives.variant(this.#root, this.#path);
-              },
-              set(value) {
-                write(this.#root, this.#path, variantName(value));
-              },
-            }
-          : {
-              get() {
-                return natives.variant(this, 0);
-              },
-              set(value) {
-                write(this, 0, variantName(value));
-              },
-            };
-        Object.defineProperty(prototype, "variant", { ...property, enumerable: true });
+        Object.defineProperty(prototype, "variant", {
+          get() {
+            return natives.variant(this.#root, this.#path);
+          },
+          set(value) {
+            if (typeof value !== "string") throw new TypeError("not a string");
+            write(this.#root, this.#path, value);
+          },
+          enumerable: true,
+        });
       }
     };
   }

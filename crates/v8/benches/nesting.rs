@@ -1,12 +1,17 @@
 //! How long a script takes to read a nested field, `c.position.x`, by how the
 //! objects in the chain are made: as host objects, one made for each read of
 //! `position`; or as instances of JavaScript classes that hold where the
-//! value is (`#root`, `#offset`) and read primitives through fast API calls,
-//! which TurboFan can inline and leave unallocated.
+//! value is (`#root`, `#offset`) and read primitives through fast API calls.
+//!
+//! TurboFan's escape analysis doesn't remove an object that a call it doesn't
+//! inline can see, as an argument or in the call's frame state, so the
+//! JavaScript objects are made too; but V8 makes them far faster than host
+//! objects.
 //!
 //! An iteration is one call of a function that reads 100,000 times
 //! ([`READS`]); `empty_loop` times the loop alone. `cargo bench -p dust_v8
-//! --bench nesting`.
+//! --bench nesting`, or `bazel run -c opt //crates/v8:nesting_bench --
+//! --bench`.
 
 #![feature(test)]
 
@@ -33,7 +38,7 @@ impl Root {
     /// The `f64` at the byte `offset`, checked as Rust would check an offset
     /// a script passes before reading it.
     fn f64(&self, offset: u32) -> Result<f64, Error> {
-        if offset % 8 == 0
+        if offset.is_multiple_of(8)
             && let Some(field) = self.fields.get(offset as usize / 8)
         {
             return Ok(field.get());
@@ -50,11 +55,6 @@ fn natives(members: &mut Members<Natives>) {
     members.method("f64", |_: &Natives, root: &Rc<Root>, offset: u32| {
         root.f64(offset)
     });
-    members.method("unchecked", |_: &Natives, root: &Rc<Root>, offset: u32| {
-        root.fields[(offset as usize / 8) % 5].get()
-    });
-    members.method("nothing", |_: &Natives, offset: u32| offset as f64);
-    members.js_method("slow", |_: &Natives, cx, _| Ok(cx.number(1.0)));
 }
 
 /// A host object of a struct in a [`Root`], at `offset`, as dust_js makes for
@@ -115,112 +115,6 @@ const CLASSES: &str = "
         get body() { return new Body(this.#root, this.#offset + 24); }
     }
     globalThis.c = new Moving(root, 0);
-    // Variants, to find what keeps escape analysis from removing objects.
-    class PubPoint {
-        constructor(root, offset) { this.root = root; this.offset = offset; }
-        get x() { return natives.f64(this.root, this.offset); }
-    }
-    class PubMoving {
-        constructor(root, offset) { this.root = root; this.offset = offset; }
-        get position() { return new PubPoint(this.root, this.offset + 8); }
-    }
-    globalThis.pub = new PubMoving(root, 0);
-    class PurePoint {
-        #offset;
-        constructor(offset) { this.#offset = offset; }
-        get x() { return this.#offset; }
-    }
-    class PureMoving {
-        #offset;
-        constructor(offset) { this.#offset = offset; }
-        get position() { return new PurePoint(this.#offset + 8); }
-    }
-    globalThis.pure = new PureMoving(0);
-    class PubPurePoint {
-        constructor(offset) { this.offset = offset; }
-        get x() { return this.offset; }
-    }
-    globalThis.pubPure = { get position() { return new PubPurePoint(8); } };
-    // The root from the closure, not the object.
-    class ConstPoint {
-        #offset;
-        constructor(offset) { this.#offset = offset; }
-        get x() { return natives.f64(root, this.#offset); }
-    }
-    globalThis.constRoot = { get position() { return new ConstPoint(8); } };
-    class ConstMoving {
-        #offset;
-        constructor(offset) { this.#offset = offset; }
-        get position() { return new ConstPoint(this.#offset + 8); }
-    }
-    globalThis.constMoving = new ConstMoving(0);
-    // A native call whose arguments don't come from the object.
-    class SidePoint {
-        #offset;
-        constructor(offset) { this.#offset = offset; }
-        get x() { return natives.f64(root, 8) + this.#offset; }
-    }
-    class SideMoving {
-        #offset;
-        constructor(offset) { this.#offset = offset; }
-        get position() { return new SidePoint(this.#offset + 8); }
-    }
-    globalThis.side = new SideMoving(0);
-    function variant(call) {
-        class P {
-            #offset;
-            constructor(offset) { this.#offset = offset; }
-            get x() { return call(this.#offset); }
-        }
-        class M {
-            #offset;
-            constructor(offset) { this.#offset = offset; }
-            get position() { return new P(this.#offset + 8); }
-        }
-        return new M(0);
-    }
-    globalThis.withSin = variant((o) => Math.sin(o));
-    globalThis.withNative = variant((o) => natives.f64(root, o));
-    globalThis.withSlow = variant((o) => natives.slow(o));
-    let sink = 0;
-    function big(o) {
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0; sink = (sink * 31 + o) | 0;
-        return sink & 1;
-    }
-    globalThis.withBig = variant(big);
-    function methods(call) {
-        class P {
-            #offset;
-            constructor(offset) { this.#offset = offset; }
-            x() { return call(this.#offset); }
-        }
-        class M {
-            #offset;
-            constructor(offset) { this.#offset = offset; }
-            position() { return new P(this.#offset + 8); }
-        }
-        return new M(0);
-    }
-    globalThis.mNative = methods((o) => natives.f64(root, o));
-    globalThis.mBig = methods(big);
-    globalThis.mUnchecked = methods((o) => natives.unchecked(root, o));
-    globalThis.mNothing = methods((o) => natives.nothing(o));
-    globalThis.callNative = (p) => natives.f64(p.root, p.offset);
 })();
 ";
 
@@ -264,12 +158,6 @@ fn bench(b: &mut Bencher, expression: &str) {
     };
     for _ in 0..WARMUPS {
         read(&mut runtime, &context);
-    }
-    if std::env::var_os("NESTING_FIXED").is_some() {
-        for _ in 0..200 {
-            read(&mut runtime, &context);
-        }
-        return;
     }
     b.iter(|| read(&mut runtime, &context));
 }
@@ -325,61 +213,4 @@ fn js_object_kept(b: &mut Bencher) {
 #[bench]
 fn host_object_kept(b: &mut Bencher) {
     bench(b, "((last = h.position), 1)");
-}
-
-#[bench]
-fn v_pub(b: &mut Bencher) {
-    bench(b, "pub.position.x");
-}
-#[bench]
-fn v_pure(b: &mut Bencher) {
-    bench(b, "pure.position.x");
-}
-#[bench]
-fn v_pub_pure(b: &mut Bencher) {
-    bench(b, "pubPure.position.x");
-}
-
-#[bench]
-fn v_const_root(b: &mut Bencher) {
-    bench(b, "constMoving.position.x");
-}
-#[bench]
-fn v_side(b: &mut Bencher) {
-    bench(b, "side.position.x");
-}
-
-#[bench]
-fn v_sin(b: &mut Bencher) {
-    bench(b, "withSin.position.x");
-}
-#[bench]
-fn v_native(b: &mut Bencher) {
-    bench(b, "withNative.position.x");
-}
-#[bench]
-fn v_slow(b: &mut Bencher) {
-    bench(b, "withSlow.position.x");
-}
-#[bench]
-fn v_big(b: &mut Bencher) {
-    bench(b, "withBig.position.x");
-}
-
-#[bench]
-fn m_native(b: &mut Bencher) {
-    bench(b, "mNative.position().x()");
-}
-#[bench]
-fn m_big(b: &mut Bencher) {
-    bench(b, "mBig.position().x()");
-}
-
-#[bench]
-fn m_unchecked(b: &mut Bencher) {
-    bench(b, "mUnchecked.position().x()");
-}
-#[bench]
-fn m_nothing(b: &mut Bencher) {
-    bench(b, "mNothing.position().x()");
 }

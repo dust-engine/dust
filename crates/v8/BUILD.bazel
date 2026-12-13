@@ -104,11 +104,19 @@ rust_test(
     deps = [":dust_v8"],
 )
 
-# libtest's benchmarks: `bazel run -c opt //crates/v8:members_bench -- --bench`.
+# libtest's benchmarks: `bazel run -c opt //crates/v8:members_bench -- --bench`,
+# and `:nesting_bench`.
 # `bazel test` runs each once, as a test.
 rust_test(
     name = "members_bench",
     srcs = ["benches/members.rs"],
+    edition = "2024",
+    deps = [":dust_v8"],
+)
+
+rust_test(
+    name = "nesting_bench",
+    srcs = ["benches/nesting.rs"],
     edition = "2024",
     deps = [":dust_v8"],
 )
