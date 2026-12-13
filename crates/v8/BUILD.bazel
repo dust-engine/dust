@@ -1,6 +1,6 @@
 load("@crates//:defs.bzl", "all_crate_deps", "aliases")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
-load("@rules_rust//rust:defs.bzl", "rust_dylib_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_dylib_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -16,24 +16,52 @@ rust_dylib_library(
     crate_name = "dust_v8",
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
-    compile_data = ["Cargo.toml"],
+    compile_data = [
+        "Cargo.toml",
+        "export_args.txt",
+        "exports.map",
+    ],
     edition = "2024",
     aliases = aliases(),
     deps = all_crate_deps(normal = True),
     rustc_env_files = [":cargo_toml_env_vars"],
     # One codegen unit in optimized builds, as Cargo.toml's release profile has,
-    # which says why. On macOS, the dylib exports V8's C interface, as build.rs has
-    # cargo do, which says why.
+    # which says why; and the link arguments with which the dylib exports V8's C
+    # interface (see build.rs).
     rustc_flags = select({
         ":opt": ["-Ccodegen-units=1"],
         "//conditions:default": [],
-    }) + select({
-        "@platforms//os:macos": [
-            "-Clink-arg=-Wl,-exported_symbol,_%s*" % prefix
-            for prefix in ["v8__", "v8_inspector__", "cppgc__", "std__", "icu_", "simdutf__", "crdtp__"]
-        ],
-        "//conditions:default": [],
-    }),
+    }) + ["@$(execpath export_args.txt)"],
+)
+
+# The build script, which cargo runs, as a tool.
+rust_binary(
+    name = "build_script",
+    crate_root = "build.rs",
+    srcs = ["build.rs"],
+    edition = "2024",
+)
+
+# The build script's link arguments for the target platform, as rustc's, and the
+# version script they name on Linux, written next to them; elsewhere it's empty. The
+# path is relative to the execution root, where rustc runs.
+genrule(
+    name = "export_args",
+    srcs = ["//third_party/v8:static_library"],
+    outs = [
+        "export_args.txt",
+        "exports.map",
+    ],
+    cmd = "CARGO_CFG_TARGET_OS=" + select({
+        "@platforms//os:macos": "macos",
+        "@platforms//os:linux": "linux",
+        "@platforms//os:windows": "windows",
+    }) + " OUT_DIR=$(RULEDIR)" +
+          " RUSTY_V8_ARCHIVE=$(execpath //third_party/v8:static_library)" +
+          " $(execpath :build_script)" +
+          " | sed -n 's/^cargo::rustc-link-arg=/-Clink-arg=/p' > $(execpath export_args.txt)" +
+          " && touch $(execpath exports.map)",
+    tools = [":build_script"],
 )
 
 config_setting(
