@@ -3,10 +3,10 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
-# V8 as the v8 crate's own release builds it, which the crate links in place of the
-# static library its build script would download (see the `v8` annotation in
-# MODULE.bazel). The prebuilt libraries and their bindings are downloaded by MODULE.bazel,
-# one of each per platform.
+# V8 as dust-engine/rusty_v8's releases build it (see extensions.bzl), which the crate
+# links in place of the static library its build script would download (see the `v8`
+# annotation in MODULE.bazel). The prebuilt libraries and their bindings are downloaded by
+# MODULE.bazel, one of each per platform.
 
 config_setting(
     name = "macos_aarch64",

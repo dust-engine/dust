@@ -187,9 +187,9 @@ new_git_repository(
 )
 
 # -----------------------------------------------------------------------------
-# V8, as the v8 crate's release prebuilds it (see crates/v8 and third_party/v8):
-# the static library and its Rust bindings, for each platform. The version and
-# the sha256s are in third_party/v8/extensions.bzl.
+# V8, as dust-engine/rusty_v8's releases prebuild it (see crates/v8 and
+# third_party/v8): the static library and its Rust bindings, for each platform.
+# The version and the sha256s are in third_party/v8/extensions.bzl.
 # -----------------------------------------------------------------------------
 rusty_v8 = use_extension("//third_party/v8:extensions.bzl", "rusty_v8")
 use_repo(

@@ -1,8 +1,12 @@
 //! The game's JavaScript: V8 behind an API that takes and returns Rust types
 //! rather than V8's. JavaScriptCore is to implement the same API on macOS.
 //!
-//! V8 is rusty_v8's prebuilt static library, which each binary using this
-//! crate links.
+//! The crate is a Rust dylib with V8 inside, so that the game and each test
+//! link V8 once, dynamically, rather than each carrying its own copy. V8 is
+//! rusty_v8's prebuilt static library, as a fork builds it with V8's C
+//! interface visible, so that the dylib can export it (see build.rs) to the
+//! code compiled in the crates that use this one, such as the `v8` crate's
+//! generic code.
 //!
 //! - A [`Runtime`] is a V8 isolate, whose scripts run in [`Context`]s. Rust
 //!   code runs in a context with a [`Scope`], which makes and reads

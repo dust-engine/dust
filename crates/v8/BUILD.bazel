@@ -1,6 +1,6 @@
 load("@crates//:defs.bzl", "all_crate_deps", "aliases")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_dylib_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -9,8 +9,9 @@ cargo_toml_env_vars(
     src = "Cargo.toml",
 )
 
-# V8, which every binary that uses it links statically (see third_party/v8).
-rust_library(
+# A Rust dylib holding V8 (see src/lib.rs). It links the standard library dynamically,
+# so a binary that uses it must too, as .bazelrc has every target do.
+rust_dylib_library(
     name = "dust_v8",
     crate_name = "dust_v8",
     crate_root = "src/lib.rs",
@@ -21,9 +22,16 @@ rust_library(
     deps = all_crate_deps(normal = True),
     rustc_env_files = [":cargo_toml_env_vars"],
     # One codegen unit in optimized builds, as Cargo.toml's release profile has,
-    # which says why.
+    # which says why. On macOS, the dylib exports V8's C interface, as build.rs has
+    # cargo do, which says why.
     rustc_flags = select({
         ":opt": ["-Ccodegen-units=1"],
+        "//conditions:default": [],
+    }) + select({
+        "@platforms//os:macos": [
+            "-Clink-arg=-Wl,-exported_symbol,_%s*" % prefix
+            for prefix in ["v8__", "v8_inspector__", "cppgc__", "std__", "icu_", "simdutf__", "crdtp__"]
+        ],
         "//conditions:default": [],
     }),
 )

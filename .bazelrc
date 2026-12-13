@@ -2,6 +2,14 @@ common --enable_platform_specific_config
 
 build --@rules_rust//rust/toolchain/channel:channel=nightly
 
+# Link Rust's standard library dynamically, as cargo does (.cargo/config.toml):
+# dust_v8 is a Rust dylib, and a binary that links one must share its standard
+# library. Set for every target rather than with each binary's `link_std_dylib`,
+# which links the standard library's dylib but leaves every Rust library handing
+# the final link its static archives too, so that a binary had two copies of
+# `core`, each with its own state, such as the functions that decode OS errors.
+build --@rules_rust//rust/settings:experimental_link_std_dylib=true
+
 # On Windows, Bazel builds every action's PATH from the bash it is given.
 # Without this, it takes BAZEL_SH or else a bash.exe it finds on PATH:
 # `C:\Program Files\Git\usr\bin` from Git Bash, but the nonexistent
